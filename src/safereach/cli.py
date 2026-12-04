@@ -28,7 +28,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-from . import __version__, hostsfile, logsources, naming, shimbuild
+from . import __version__, fingerprints, hostsfile, logsources, naming, shimbuild
 from .audit import AuditLog
 from .config import (
     DEFAULT_CONFIG_PATH,
@@ -1849,6 +1849,8 @@ def _fix_stale(
     a fresh probe of its own.
     """
     stale = [alias for marker, alias, detail in rows if marker == BAD and " != expected " in detail]
+    if getattr(args, "force", False):
+        stale += [a for marker, a, detail in rows if marker == BAD and "newer shim" in detail]
     if not stale:
         return rows
     try:
@@ -1879,14 +1881,24 @@ async def _probe_hosts(settings: Settings, expected: str) -> list[tuple[str, str
                     return (WARN, host.alias, "client-only: no shim, this key has a shell")
                 return (WARN, host.alias, f"reachable, no shim — run `enroll {host.alias}`")
             if version != expected:
+                if fingerprints.classify(version, expected) == "unknown":
+                    # The host is AHEAD: a newer safereach updated it. Pushing this
+                    # version's shim would be a downgrade, so the advice is the opposite.
+                    return (
+                        BAD,
+                        host.alias,
+                        f"host runs a newer shim {version} than this safereach "
+                        f"{__version__} ({expected}) — update this machine: "
+                        "`uvx safereach@latest install`, then restart your agents",
+                    )
                 # Drift is the realistic failure mode — every release that changes the
                 # spec causes it. `doctor --fix` re-pushes (see cmd_doctor) rather than
                 # telling you to run yet another command.
                 return (
                     BAD,
                     host.alias,
-                    f"shim {version} != expected {expected} — run `doctor --fix` "
-                    f"or `shim-update {host.alias}`",
+                    f"shim {fingerprints.describe(version)} != expected {expected} — run "
+                    f"`doctor --fix` or `shim-update {host.alias}`",
                 )
             return (OK, host.alias, f"reachable, shim {version}")
 
@@ -2789,6 +2801,22 @@ def cmd_shim_update(args: argparse.Namespace) -> int:
 
     failures = 0
     for host in hosts:
+        if not args.force:
+            # Never replace a shim this version does not know with an older one: that
+            # host was most likely updated by a newer safereach.
+            try:
+                current, _code = asyncio.run(_probe_one(settings, host))
+            except SSHError:
+                current = None
+            if current and fingerprints.classify(current, expected) == "unknown":
+                say(
+                    f"{BAD} {host.alias}: the host runs shim {current}, which this safereach "
+                    f"{__version__} does not know — most likely a newer release. Not "
+                    "downgrading it. Update this machine (`uvx safereach@latest install`), "
+                    "or pass --force to push this version's shim anyway."
+                )
+                failures += 1
+                continue
         ok, detail = _update_shim(host, settings, args, shim_path, expected)
         say(f"{OK if ok else BAD} {host.alias}: {detail}")
         failures += not ok
@@ -3249,6 +3277,11 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--offline", action="store_true", help="skip network checks")
     p.add_argument("--fix", action="store_true", help="re-push the shim to any drifted host")
     p.add_argument(
+        "--force",
+        action="store_true",
+        help="--fix: also replace a shim NEWER than this version (a downgrade)",
+    )
+    p.add_argument(
         "--via", metavar="SSH_ALIAS", help="--fix: ssh_config alias with admin access to the host"
     )
     p.add_argument(
@@ -3274,6 +3307,11 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("shim-update", help="rebuild and redeploy the shim")
     p.add_argument("host", nargs="?")
     p.add_argument("--all", action="store_true")
+    p.add_argument(
+        "--force",
+        action="store_true",
+        help="replace a shim this version does not know (most likely newer) anyway",
+    )
     p.add_argument(
         "--via", metavar="SSH_ALIAS", help="ssh_config alias with admin access to the host"
     )
