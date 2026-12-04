@@ -4,6 +4,69 @@ All notable changes, newest first. Versions are PyPI releases; each is tagged `v
 Every entry says what a user has to do on upgrade, because a shim fingerprint change
 refuses every host until `safereach shim-update --all` runs.
 
+## 0.5.3 — safer setup and upgrades
+
+Fixes from rolling out 0.5.2, where the tool did the wrong thing without saying so or gave
+advice meant for a different situation. Nothing in this release changes what an agent may
+read. The shim fingerprint is **unchanged** (`1e1bfc69aca4`), so **hosts need no update**:
+no `shim-update`, no `doctor --fix`, no re-enrolment. Only the agents move:
+
+```bash
+# quit Claude Desktop first (⌘Q), or it may write its old config back
+uvx --refresh safereach@0.5.3 install
+safereach doctor --processes        # then restart any agent it lists as older
+```
+
+- **`enroll` merges into `hosts.yaml` instead of replacing it.** `enroll dgx --hardened`
+  replaced a four-host file with dgx alone. Now only the hosts in the run are replaced or
+  added; every other entry, `defaults:` and the comments stay byte for byte. A backup
+  (`hosts.yaml.bak-<time>`, last 5 kept) is written first, the file is replaced through a
+  temp file and a rename, and the result is reported (`1 enrolled (dgx), 3 kept (…)`).
+  `--replace` keeps the old whole-file behaviour. A host's existing name is kept.
+- **Re-enrolling a hardened host without `--hardened` is refused** (unless `--replace`):
+  it would have moved the agent back onto your own account without a word.
+- **Re-enrolment keeps log sources the host has but `hosts.yaml` lacks.** It reads the
+  host's own policy and says which sources came only from there.
+- **`enroll --hardened` works when sudo asks for a password.** It checks for passwordless
+  sudo first; otherwise it asks once per host (or reads `--sudo-password-stdin`) and sends
+  the password on the session's stdin, never in argv, a log or `hosts.yaml`. A guard
+  makes sure a password sudo did not read is never run or echoed. `--no-prompt` still
+  fails fast.
+- **Hardening a host removes its old plain-mode access.** Left behind, the plain-mode shim
+  found the new root-owned policy, could not read it, and refused every command
+  (`cannot read /etc/safereach/config.json`). `enroll --hardened` now removes our key line
+  and `~/.local/bin/safereach-shim` from your account and says so; other
+  `authorized_keys` lines are untouched. `unenroll <host> --plain-only` does just that.
+- **`provision` works on hosts from `~/.ssh/config`.** It planned to connect to
+  `imtiaz@None` and create a user `None`. It now resolves them with `ssh -G`, refuses
+  anything it cannot resolve, never makes your own account the diag user, and provisions
+  them the way `enroll --hardened` does, updating the `hosts.yaml` entry.
+- **The fingerprint error says which side is behind.** A host on a known older shim gets
+  `shim-update` / `doctor --fix`, as before. A host on a shim this version does not know
+  — in practice one a newer safereach updated — tells you to update the agent
+  (`uvx safereach@latest install`) and restart it. `doctor --fix` and `shim-update` no
+  longer push an older shim over a newer one without `--force`.
+- **`doctor` checks which version each agent runs.** `registered (0.5.0 — this is 0.5.3;
+  run install)` is a problem, an unpinned registration a warning, and Claude Code is read
+  from `~/.claude.json` instead of being skipped. `doctor --processes` lists running
+  safereach servers and flags older ones to restart. `doctor` also no longer crashes on a
+  host entry with no `key:`.
+- **`install` warns when Claude Desktop is running**, reads every config back after
+  writing it, names the agents to restart, and warns about older servers still running.
+- **Next steps fit the situation.** `enroll` suggests `install` only when an agent is not
+  registered or is on another version, and otherwise says to restart agents. `logs
+  add/remove/scan` say agents see the change after a restart. The `hosts.yaml` headers
+  point at `enroll <alias> --hardened`.
+- **`logs scan` says what the account cannot read**: one line when it cannot reach Docker
+  or syslog, pointing at `enroll <alias> --hardened` (never at the docker group).
+- **The scan prompt acts on whole lines only.** A pasted shell command toggled item 3
+  (from `-maxdepth 3`) and ignored the rest; now anything that is not an item number
+  changes nothing and is named, with a hint when the line looks like a command.
+
+Checked end to end on the test rig (`tests/e2e/test_setup_upgrade.py`): the 0.5.2 rollout
+path, including a second admin whose sudo wants a password, with the password checked
+absent from the host's journal and auth log.
+
 ## 0.5.2 — searching rotated logs
 
 An agent investigating an incident could not find a request ID from earlier in the week.

@@ -18,7 +18,12 @@ the network; `doctor` answers whether each one is reachable and hardened.
 | Symptom | Cause, and what to do |
 |---|---|
 | `no safereach-shim installed` | Run `safereach enroll <host>` |
-| `shim <x> != expected <y>` | The allowlist changed with this release; run `doctor --fix` or `shim-update --all`. Hosts are refused until you do — see [Upgrading](../README.md#upgrading) |
+| `shim <x> != expected <y>` | The host is **behind**: the allowlist changed with this release. Run `doctor --fix` or `shim-update --all`. Hosts are refused until you do — see [Upgrading](../README.md#upgrading) and [fingerprint mismatch](#refused-fingerprint-mismatch) |
+| `runs a newer safereach-shim` / `host runs a newer shim` | The host is **ahead**: a newer safereach updated it and this agent's copy is the old one. Update the agent (`uvx safereach@latest install`) and restart it. Do not `shim-update` from the old version — it refuses to downgrade without `--force` |
+| `Claude Desktop: registered (0.5.0 — this is …)` | Desktop still launches the old version. See [Claude Desktop still on the old version](#claude-desktop-still-on-the-old-version) |
+| `cannot read /etc/safereach/config.json: Permission denied` | The host was hardened, but this agent still connects as your own account through an old plain-mode key. Restart the agent so it uses the diag account; from 0.5.3 `enroll --hardened` removes that old access (`unenroll <host> --plain-only` for a host hardened earlier) |
+| `sudo needs a password there` (from `enroll --hardened`) | Run it in a terminal to be asked, or pass `--sudo-password-stdin` with the password on stdin |
+| `hosts.yaml has it as hardened` (from `enroll`) | Re-enrolling without `--hardened` would switch the agent back to your own account. Add `--hardened`, or `--replace` if you mean it |
 | `SECURITY: the login shell … answered` | The key that connected has no forced command. Either no shim is installed, or ssh authenticated with a different key than the enrolled one. Re-enrol `--hardened` and check `doctor` |
 | `is the Docker API on this host` | `curl` never reaches the Docker proxy, however `curl_targets` is written; use `docker` |
 | `is not a permitted curl target` | `curl_targets` entries are `host:port`; a bare host means ports 80 and 443 only |
@@ -29,6 +34,39 @@ the network; `doctor` answers whether each one is reachable and hardened.
 | `Permission denied (publickey)` | Remote `~/.ssh` must be `700`, `authorized_keys` `600` |
 | `Too many authentication failures` | Add `IdentitiesOnly yes` to `~/.ssh/config` |
 | Agent reports a parse error | Something wrote to stdout, which carries JSON-RPC; check stderr |
+
+## Refused: fingerprint mismatch
+
+Every shim reports a fingerprint of the allowlist it enforces, and the server refuses a
+host whose fingerprint differs from its own. Which side to update depends on direction,
+and the message says which:
+
+- **The host is behind** (`shim <x> != expected <y>`, with the release `<x>` came from).
+  This version changed the allowlist. Run `safereach doctor --fix`, or `safereach
+  shim-update <host>`. No agent restart is needed.
+- **The host is ahead** (`runs a newer safereach-shim`). The fingerprint is not one this
+  version knows: a newer safereach has updated the host, and this agent runs an older
+  copy. Update the agent — `uvx safereach@latest install` — and restart it. Running
+  `shim-update` or `doctor --fix` from the old version would put its older shim back,
+  which is why both refuse without `--force`.
+
+`safereach doctor --processes` lists the safereach servers running on this machine with
+their versions, to find the agent still on the old one.
+
+## Claude Desktop still on the old version
+
+`doctor` says `Claude Desktop: registered (0.5.0 — this is 0.5.3; run install)` after you
+ran `install`. Claude Desktop keeps its config in memory while it runs and can write it
+back over a change made underneath it. Quit it with ⌘Q (closing the window is not
+enough), then:
+
+```bash
+uvx --refresh safereach@0.5.3 install
+safereach doctor
+```
+
+`install` warns when Desktop is running and reads each config back after writing it, so a
+change that did not stick is reported there. Restart Desktop afterwards.
 
 ## Using an ssh config kept elsewhere
 
