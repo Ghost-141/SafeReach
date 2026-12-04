@@ -28,7 +28,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-from . import __version__, logsources, naming, shimbuild
+from . import __version__, hostsfile, logsources, naming, shimbuild
 from .audit import AuditLog
 from .config import (
     DEFAULT_CONFIG_PATH,
@@ -42,7 +42,14 @@ from .console import console, status_mark, status_table
 from .discovery import scp_command, ssh_command
 from .install import adapters as ad
 from .ssh import SHELL_ANSWERED, SSHError, SSHPool, unrestricted_key_message
-from .validator import BUILTIN_DENY_PATHS, Rejected, check_log_dir, render, validate
+from .validator import (
+    BUILTIN_DENY_PATHS,
+    Rejected,
+    check_log_dir,
+    check_log_source,
+    render,
+    validate,
+)
 from .versioning import fingerprint
 
 OK = "ok"
@@ -641,6 +648,14 @@ echo "SHIM=$("$HOME/.local/bin/safereach-shim" --version)"
 """
 
 
+def _config_path(args: argparse.Namespace) -> Path:
+    """The hosts.yaml a command writes: --config, then $SAFEREACH_CONFIG, then the default."""
+    if getattr(args, "config", None):
+        return Path(args.config).expanduser()
+    env = os.environ.get("SAFEREACH_CONFIG")
+    return Path(env).expanduser() if env else DEFAULT_CONFIG_PATH
+
+
 def _yaml_key(name: str) -> str:
     """An alias the agent can address. `user@host` is not usable as one."""
     return name.split("@")[-1]
@@ -806,6 +821,35 @@ def _apply_log_policy(
             "install the `acl` package or grant the diag group read access by hand"
         )
     return True
+
+
+def _host_policy_sources(
+    alias: str, ssh_argv: list[str]
+) -> tuple[dict[str, dict[str, str]], list[str]] | None:
+    """``(log_sources, log_path_prefixes)`` from the host's own policy, or None.
+
+    Tries as the connecting account (a plain host's policy is its own file), then under
+    sudo for a hardened host's root-owned one. Never fatal: a host that cannot answer
+    simply contributes nothing, and enrolment goes on with what hosts.yaml says.
+    """
+    code, res, _ = logsources.run_hostlogs(ssh_argv, "policy", {}, sudo=False)
+    if code == 3:
+        code, res, _ = logsources.run_hostlogs(ssh_argv, "policy", {}, sudo=True)
+    if code != 0 or not res or not res.get("ok"):
+        return None
+    sources: dict[str, dict[str, str]] = {}
+    for name, raw in (res.get("log_sources") or {}).items():
+        try:
+            sources[name] = check_log_source(name, raw)
+        except (Rejected, TypeError, KeyError):
+            continue
+    paths: list[str] = []
+    for p in res.get("log_path_prefixes") or []:
+        try:
+            paths.append(check_log_dir(p))
+        except (Rejected, TypeError):
+            continue
+    return sources, paths
 
 
 def _grant_log_access(alias: str, ssh_argv: list[str], conf: dict[str, Any], group: str) -> None:
@@ -1247,18 +1291,23 @@ def _enroll_hardened(
     }
 
 
-def _resolve_enroll_names(aliases: list[str], args: argparse.Namespace) -> dict[str, str]:
+def _resolve_enroll_names(
+    aliases: list[str], args: argparse.Namespace, existing: dict[str, str] | None = None
+) -> dict[str, str]:
     """Decide what each host will be called, before any of them are touched.
 
     Order of authority: an explicit --name, then a --names file, then a prompt, then the
-    suggestion. Prompting is TTY-gated so scripted and CI enrolment never blocks — the
-    regression that would make this feature actively harmful.
+    suggestion. A host already in hosts.yaml suggests the name it has there, so a
+    re-enrolment keeps it. Prompting is TTY-gated so scripted and CI enrolment never
+    blocks — the regression that would make this feature actively harmful.
     """
     from . import discovery
 
+    existing = existing or {}
     resolved = {a: discovery.resolve_alias(a) for a in aliases}
     suggestions = {
-        a: naming.suggest_alias(a if not naming.is_bare_address(a) else None, r.hostname)
+        a: existing.get(a)
+        or naming.suggest_alias(a if not naming.is_bare_address(a) else None, r.hostname)
         for a, r in resolved.items()
     }
 
@@ -1301,8 +1350,14 @@ def _resolve_enroll_names(aliases: list[str], args: argparse.Namespace) -> dict[
 def cmd_enroll(args: argparse.Namespace) -> int:
     from . import discovery
 
+    # The file this run writes is merged into, not replaced, so what it already records
+    # about a host (log sources, log paths, its name) is read from that same file.
+    dest = Path(args.out).expanduser() if args.out else _config_path(args)
+    old_text = dest.read_text(encoding="utf-8") if dest.is_file() else None
     try:
-        settings: Settings | None = load_settings(args.config)
+        settings: Settings | None = load_settings(
+            str(dest) if old_text is not None else args.config
+        )
     except (FileNotFoundError, ValueError):
         settings = None
 
@@ -1342,21 +1397,67 @@ def cmd_enroll(args: argparse.Namespace) -> int:
         say(f"{BAD} --log-source: {rej.reason}")
         return 2
 
-    chosen_names = _resolve_enroll_names(aliases, args)
+    dest_hosts = hostsfile.entries(old_text)
+    replaces = {a: hostsfile.match_key(dest_hosts, a) for a in aliases}
+    if not args.replace:
+        # Re-enrolling a hardened host in plain mode would quietly move the agent back
+        # onto the operator's own account. Refuse before anything on the host changes.
+        downgrade = [
+            a
+            for a, key in replaces.items()
+            if key and not args.hardened and _entry_is_hardened(dest_hosts[key])
+        ]
+        if downgrade:
+            for a in downgrade:
+                say(
+                    f"{BAD} {a}: hosts.yaml has it as hardened ({replaces[a]!r} connects as "
+                    f"{dest_hosts[replaces[a]].get('user')!r}); enrolling without --hardened "
+                    "would switch the agent to your own account."
+                )
+            say("   Add --hardened to re-enrol it hardened, or --replace if you mean it.")
+            return 2
+
+    chosen_names = _resolve_enroll_names(
+        aliases, args, existing={a: k for a, k in replaces.items() if k}
+    )
+    taken = {k for k in dest_hosts if k not in set(replaces.values())}
+    clash = [a for a in aliases if chosen_names[a] in taken and not args.replace]
+    if clash:
+        for a in clash:
+            say(
+                f"{BAD} {a}: the name {chosen_names[a]!r} already belongs to another host in {dest}"
+            )
+        say("   Pick another with --name, or rename the existing entry first.")
+        return 2
+    config_aliases = set(discovery.candidate_aliases())
 
     # Where this host's logs are, decided before anything is installed: the scan uses
     # the same SSH access enrolment does, and the answer goes into the policy written
     # below. A hardened scan runs under sudo so it sees every service's open files.
     log_sources: dict[str, dict[str, dict[str, str]]] = {}
     for alias in aliases:
+        ssh_argv = [*ssh_command(), "-o", "BatchMode=yes", alias]
         prior = _existing_host(settings, alias)
         existing = {**(prior.log_sources if prior else {}), **cli_sources}
+        # What the host enforces today counts too: hosts.yaml can lag behind it (an
+        # earlier run that rewrote the file, or a different copy of it), and a source
+        # dropped here is dropped from the host's policy below.
+        on_host = _host_policy_sources(alias, ssh_argv)
+        if on_host is not None:
+            host_sources, host_paths = on_host
+            only = {k: v for k, v in host_sources.items() if k not in existing}
+            if only:
+                say(
+                    f"   {alias}: keeping {len(only)} log source(s) the host has but "
+                    f"hosts.yaml does not: {', '.join(sorted(only))}"
+                )
+                existing = {**only, **existing}
+            extra_paths = [p for p in host_paths if p not in log_paths[alias]]
+            if extra_paths:
+                say(f"   {alias}: keeping log path(s) from the host: {', '.join(extra_paths)}")
+                log_paths[alias] = [*log_paths[alias], *extra_paths]
         log_sources[alias] = _choose_log_sources(
-            alias,
-            [*ssh_command(), "-o", "BatchMode=yes", alias],
-            existing,
-            args,
-            sudo=args.hardened,
+            alias, ssh_argv, existing, args, sudo=args.hardened
         )
 
     if args.hardened:
@@ -1417,74 +1518,144 @@ def cmd_enroll(args: argparse.Namespace) -> int:
         say(f"\n{BAD} nothing was enrolled")
         return 1
 
-    default_allow = DEFAULT_ALLOW
-    lines = [
-        "# Written by `safereach enroll`.",
-        "#",
-        "# Each host runs safereach-shim behind an SSH forced command, so the key below can",
-        "# invoke nothing else — the allowlist is enforced ON THE HOST, not just here.",
-        "#",
-        "# Note these hosts authenticate as your own account, so a shim bug would carry",
-        "# your privileges. For a dedicated unprivileged account as well:",
-        "#     safereach provision <alias> --admin-user <you>",
-        "",
-        "defaults:",
-        "  audit_log: ~/.local/state/safereach/audit.jsonl",
-        "",
-        "hosts:",
-    ]
-    config_aliases = set(discovery.candidate_aliases())
+    blocks: list[tuple[str, str | None, list[str]]] = []
     for host in enrolled:
         alias = host["alias"]
-        # Only delegate to ~/.ssh/config for aliases that are actually Host entries
-        # there — that path preserves ProxyJump and friends. Anything else (a bare
-        # hostname, or `user@host`) is written explicitly, because asyncssh takes the
-        # connect target literally and would try to resolve "user@host" as a DNS name.
-        # A hardened host connects as the *diag* account, so it must never resolve
-        # through ~/.ssh/config — that would silently reconnect as your own user and
-        # bypass the unprivileged account entirely.
-        chosen = chosen_names.get(alias)
-        if host.get("hardened"):
-            key_name = chosen or _yaml_key(host["hostname"] or alias)
-            connection = [
-                f"    hostname: {host['hostname'] or alias}",
-                f"    user: {host['user']}",
-                f"    port: {host['port']}",
-            ]
-            if host.get("docker_host"):
-                connection.append(f"    docker_host: {host['docker_host']}")
-        elif alias in config_aliases:
-            key_name = chosen or _yaml_key(alias)
-            connection = [f"    ssh_config_host: {alias}"]
-        else:
-            key_name = chosen or _yaml_key(host["hostname"] or alias)
-            connection = [
-                f"    hostname: {host['hostname'] or alias}",
-                f"    user: {host['user']}",
-                f"    port: {host['port']}",
-            ]
-        lines += [
-            f"  {key_name}:",
-            f"    id: {naming.host_id(host['hostname'] or alias, host.get('port') or 22)}",
-            *connection,
-            f"    key: {KEY_PATH}",
-            f'    description: "{host["description"]}"',
-            f"    allow: [{', '.join(default_allow)}]",
-            "    curl_targets: [localhost, 127.0.0.1]",
-            *([f"    elevated: [{', '.join(args.elevated)}]"] if args.elevated else []),
-            *([f"    log_paths: [{', '.join(log_paths[alias])}]"] if log_paths.get(alias) else []),
-            *logsources.yaml_lines(log_sources.get(alias) or {}),
-            "",
+        key_name = chosen_names.get(alias) or _yaml_key(host["hostname"] or alias)
+        blocks.append(
+            (
+                key_name,
+                replaces.get(alias),
+                _host_block(
+                    key_name,
+                    host,
+                    via_ssh_config=alias in config_aliases,
+                    elevated=args.elevated,
+                    log_paths=log_paths.get(alias) or [],
+                    sources=log_sources.get(alias) or {},
+                ),
+            )
+        )
+    return _write_hosts_file(dest, old_text, blocks, replace=args.replace, enrolled=enrolled)
+
+
+#: Header of a hosts.yaml that `enroll` creates. Only written when there is no file yet
+#: (or with --replace): an existing file keeps its own header and comments.
+ENROLL_HEADER = [
+    "# Written by `safereach enroll`.",
+    "#",
+    "# Each host runs safereach-shim behind an SSH forced command, so the key below can",
+    "# invoke nothing else — the allowlist is enforced ON THE HOST, not just here.",
+    "#",
+    "# Hosts enrolled without --hardened authenticate as your own account, so a shim bug",
+    "# would carry your privileges. For a dedicated unprivileged account as well:",
+    "#     safereach enroll <alias> --hardened",
+    "",
+    "defaults:",
+    "  audit_log: ~/.local/state/safereach/audit.jsonl",
+    "",
+    "hosts:",
+]
+
+
+def _host_block(
+    key_name: str,
+    host: dict[str, Any],
+    *,
+    via_ssh_config: bool,
+    elevated: list[str],
+    log_paths: list[str],
+    sources: dict[str, dict[str, str]],
+) -> list[str]:
+    """One host's hosts.yaml block, without line ends."""
+    alias = host["alias"]
+    # Only delegate to ~/.ssh/config for aliases that are actually Host entries there —
+    # that path preserves ProxyJump and friends. Anything else (a bare hostname, or
+    # `user@host`) is written explicitly, because asyncssh takes the connect target
+    # literally and would try to resolve "user@host" as a DNS name. A hardened host
+    # connects as the *diag* account, so it must never resolve through ~/.ssh/config —
+    # that would silently reconnect as your own user and bypass the unprivileged account.
+    if host.get("hardened") or not via_ssh_config:
+        connection = [
+            f"    hostname: {host['hostname'] or alias}",
+            f"    user: {host['user']}",
+            f"    port: {host['port']}",
         ]
+        if host.get("hardened") and host.get("docker_host"):
+            connection.append(f"    docker_host: {host['docker_host']}")
+    else:
+        connection = [f"    ssh_config_host: {alias}"]
+    return [
+        f"  {key_name}:",
+        f"    id: {naming.host_id(host['hostname'] or alias, host.get('port') or 22)}",
+        *connection,
+        f"    key: {KEY_PATH}",
+        f'    description: "{host["description"]}"',
+        f"    allow: [{', '.join(DEFAULT_ALLOW)}]",
+        "    curl_targets: [localhost, 127.0.0.1]",
+        *([f"    elevated: [{', '.join(elevated)}]"] if elevated else []),
+        *([f"    log_paths: [{', '.join(log_paths)}]"] if log_paths else []),
+        *logsources.yaml_lines(sources),
+        "",
+    ]
 
-    dest = Path(args.out).expanduser() if args.out else DEFAULT_CONFIG_PATH
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    dest.write_text("\n".join(lines), encoding="utf-8")
-    dest.chmod(0o600)
 
-    say(f"\n{OK} enrolled {len(enrolled)} host(s); wrote {dest}")
-    say("\nNext:  safereach install")
+def _entry_is_hardened(entry: dict[str, Any]) -> bool:
+    """Whether a hosts.yaml entry connects through a hardened enrolment's diag account.
+
+    The file has no explicit flag, so this reads the marks a hardened enrolment leaves:
+    its description, the docker proxy socket, or a direct connection as `diag`.
+    """
+    if entry.get("ssh_config_host"):
+        return False
+    return (
+        str(entry.get("description") or "").endswith("(hardened)")
+        or str(entry.get("docker_host") or "").startswith("unix:///run/safereach/")
+        or entry.get("user") == "diag"
+    )
+
+
+def _write_hosts_file(
+    dest: Path,
+    old_text: str | None,
+    blocks: list[tuple[str, str | None, list[str]]],
+    *,
+    replace: bool,
+    enrolled: list[dict[str, Any]],
+) -> int:
+    """Merge (or, with --replace, rewrite) hosts.yaml; back it up first; say what changed."""
+    if old_text is None or replace:
+        body = [*ENROLL_HEADER]
+        for _key, _replaces, lines in blocks:
+            body += lines
+        text = "\n".join(body)
+        kept: list[str] = []
+        dropped = (
+            [k for k in hostsfile.entries(old_text) if k not in {b[0] for b in blocks}]
+            if old_text
+            else []
+        )
+        summary = f"{len(blocks)} enrolled ({', '.join(b[0] for b in blocks)})"
+        if dropped:
+            summary += f", {len(dropped)} removed by --replace ({', '.join(dropped)})"
+    else:
+        result = hostsfile.merge(old_text, blocks)
+        text, kept = result.text, result.kept
+        summary = f"{len(blocks)} enrolled ({', '.join(b[0] for b in blocks)})"
+        if kept:
+            summary += f", {len(kept)} kept ({', '.join(kept)})"
+    saved = hostsfile.backup(dest)
+    hostsfile.atomic_write(dest, text)
+    say(f"\n{OK} enrolled {len(enrolled)} host(s); wrote {dest}: {summary}")
+    if saved:
+        say(f"   previous version saved as {saved.name}")
+    say("")
+    _next_steps_after_enroll()
     return 0
+
+
+def _next_steps_after_enroll() -> None:
+    say("Next:  safereach install")
 
 
 # --------------------------------------------------------------------------------------
@@ -2919,7 +3090,13 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p.add_argument("hosts", nargs="*", help="aliases to enroll")
     p.add_argument("--all", action="store_true", help="every reachable host in ~/.ssh/config")
-    p.add_argument("--out", help="where to write hosts.yaml")
+    p.add_argument("--out", help="where to write hosts.yaml (merged into if it exists)")
+    p.add_argument(
+        "--replace",
+        action="store_true",
+        help="rewrite hosts.yaml with only the hosts in this run, instead of merging; "
+        "also allows re-enrolling a hardened host without --hardened",
+    )
     p.add_argument("--name", help="name for a single-host enrolment")
     p.add_argument("--names", metavar="FILE", help="apply names from a YAML file")
     p.add_argument(

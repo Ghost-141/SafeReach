@@ -424,14 +424,47 @@ def apply(params):
     return 0
 
 
+# --------------------------------------------------------------------------------------
+# policy — read what the host's own policy says about logs, change nothing
+# --------------------------------------------------------------------------------------
+
+
+def policy(params):
+    """The log settings the host enforces today, so a re-enrolment cannot drop them.
+
+    The root policy wins when it exists (a hardened host); reading it needs root. A host
+    with neither file answers with empty settings rather than an error.
+    """
+    path = ROOT_POLICY if os.path.exists(ROOT_POLICY) else os.path.expanduser(USER_POLICY)
+    if path == ROOT_POLICY and os.geteuid() != 0 and not os.access(path, os.R_OK):
+        _emit({"ok": False, "need_root": True})
+        return NEED_ROOT
+    if not os.path.exists(path):
+        _emit({"ok": True, "policy": None, "log_sources": {}, "log_path_prefixes": []})
+        return 0
+    try:
+        with open(path) as fh:
+            cfg = json.load(fh)
+    except (OSError, ValueError) as exc:
+        _emit({"ok": False, "error": f"cannot read {path}: {exc}"})
+        return 1
+    sources = cfg.get("log_sources") if isinstance(cfg.get("log_sources"), dict) else {}
+    prefixes = (
+        cfg.get("log_path_prefixes") if isinstance(cfg.get("log_path_prefixes"), list) else []
+    )
+    _emit({"ok": True, "policy": path, "log_sources": sources, "log_path_prefixes": prefixes})
+    return 0
+
+
+MODES = {"discover": discover, "apply": apply, "policy": policy}
+
+
 def main(argv):
-    if len(argv) != 3 or argv[1] not in ("discover", "apply"):
-        sys.stderr.write("usage: hostlogs.py discover|apply BASE64-JSON\n")
+    if len(argv) != 3 or argv[1] not in MODES:
+        sys.stderr.write("usage: hostlogs.py discover|apply|policy BASE64-JSON\n")
         return 2
     params = json.loads(base64.b64decode(argv[2]).decode("utf-8"))
-    if argv[1] == "discover":
-        return discover(params)
-    return apply(params)
+    return MODES[argv[1]](params)
 
 
 if __name__ == "__main__":
