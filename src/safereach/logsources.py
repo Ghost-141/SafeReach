@@ -439,18 +439,25 @@ def run_hostlogs(
     The program goes on stdin and its parameters as one base64 argument, so nothing the
     host sees is shell-interpreted beyond a fixed command line.
     """
+    from . import sudo as sudo_mod
+
     source = Path(__file__).with_name("hostlogs.py").read_text(encoding="utf-8")
     blob = base64.b64encode(json.dumps(params).encode("utf-8")).decode("ascii")
-    remote = f"{'sudo -n ' if sudo else ''}python3 -I - {mode} {blob}"
+    inner = f"python3 -I - {mode} {blob}"
     try:
-        proc = subprocess.run(
-            [*ssh_argv, remote],
-            input=source,
-            capture_output=True,
-            text=True,
-            timeout=timeout,
-            check=False,
-        )
+        if sudo:
+            # With a sudo password held for this host, it goes on stdin ahead of the
+            # program (see safereach.sudo); without one this is `sudo -n`, as before.
+            proc = sudo_mod.run(ssh_argv, inner, source, timeout=timeout)
+        else:
+            proc = subprocess.run(
+                [*ssh_argv, inner],
+                input=source,
+                capture_output=True,
+                text=True,
+                timeout=timeout,
+                check=False,
+            )
     except subprocess.TimeoutExpired:
         return 124, None, f"timed out after {timeout}s"
     parsed: dict[str, Any] | None = None

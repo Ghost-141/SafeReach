@@ -28,7 +28,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-from . import __version__, fingerprints, hostsfile, logsources, naming, shimbuild
+from . import __version__, fingerprints, hostsfile, logsources, naming, shimbuild, sudo
 from .audit import AuditLog
 from .config import (
     DEFAULT_CONFIG_PATH,
@@ -433,12 +433,10 @@ def _discover_env_digests(alias: str, key: str) -> list[str]:
     """
     # The key travels INSIDE the script on stdin, never as an argument: sudo logs its
     # command line to the journal, which the diag account can read with journalctl.
-    proc = subprocess.run(
-        [*ssh_command(), "-o", "BatchMode=yes", alias, "sudo -n bash -s"],
-        input=ENV_VALUE_SCRIPT.format(roots=" ".join(ENV_SCAN_ROOTS), key=key),
-        capture_output=True,
-        text=True,
-        check=False,
+    proc = sudo.run(
+        [*ssh_command(), "-o", "BatchMode=yes", alias],
+        "bash -s",
+        ENV_VALUE_SCRIPT.format(roots=" ".join(ENV_SCAN_ROOTS), key=key),
     )
     if proc.returncode != 0:
         return []
@@ -453,12 +451,10 @@ def _discover_env_keys(alias: str) -> list[str]:
     `SALT=`, `NEXTAUTH_SECRET=` or `SMTP_USER=` wherever they surface, including in logs
     and `systemctl show` output that the generic "looks like a password" patterns miss.
     """
-    proc = subprocess.run(
-        [*ssh_command(), "-o", "BatchMode=yes", alias, "sudo -n bash -s"],
-        input=ENV_KEY_SCRIPT.format(roots=" ".join(ENV_SCAN_ROOTS)),
-        capture_output=True,
-        text=True,
-        check=False,
+    proc = sudo.run(
+        [*ssh_command(), "-o", "BatchMode=yes", alias],
+        "bash -s",
+        ENV_KEY_SCRIPT.format(roots=" ".join(ENV_SCAN_ROOTS)),
     )
     if proc.returncode != 0:
         return []
@@ -646,6 +642,67 @@ echo "PROXY_STATUS=$(docker inspect -f '{{{{.State.Status}}}}' safereach-docker-
 echo "PROXY_MODE=$MODE"
 if [ "$MODE" = "unix" ]; then echo "DOCKER_HOST=unix://$SOCK"; else echo "DOCKER_HOST=tcp://127.0.0.1:{proxy_port}"; fi
 """
+
+
+#: Runs as the ADMIN account after a hardened enrolment, no sudo. Takes out the
+#: plain-mode access a host may still have from an earlier `enroll` without --hardened:
+#: our forced-command key line in this account's authorized_keys, and the user-local shim
+#: and policy. Left in place, that shim finds the new root-owned /etc/safereach policy
+#: first, cannot read it, and refuses every command for any agent still connecting as
+#: this account. Every other authorized_keys line is left byte for byte. Reports counts.
+PLAIN_CLEANUP_SCRIPT = r"""set -eu
+KEYS=0
+AK="$HOME/.ssh/authorized_keys"
+if [ -f "$AK" ]; then
+    cp "$AK" "$HOME/.ssh/.ak.new"
+{strip}
+    before=$(wc -l < "$AK"); after=$(wc -l < "$HOME/.ssh/.ak.new")
+    if [ "$before" -ne "$after" ]; then
+        chmod 600 "$HOME/.ssh/.ak.new"
+        mv "$HOME/.ssh/.ak.new" "$AK"
+        KEYS=$((before - after))
+    else
+        rm -f "$HOME/.ssh/.ak.new"
+    fi
+fi
+SHIM=absent
+if [ -e "$HOME/.local/bin/safereach-shim" ]; then rm -f "$HOME/.local/bin/safereach-shim"; SHIM=removed; fi
+POLICY=absent
+if [ -d "$HOME/.config/safereach-shim" ]; then rm -rf "$HOME/.config/safereach-shim"; POLICY=removed; fi
+echo "PLAIN_KEYS=$KEYS"
+echo "PLAIN_SHIM=$SHIM"
+echo "PLAIN_POLICY=$POLICY"
+"""
+
+
+def _remove_plain_access(alias: str, admin_argv: list[str]) -> bool:
+    """Take out plain-mode access from the admin account; say what was there. Never fatal."""
+    script = PLAIN_CLEANUP_SCRIPT.format(strip=_strip_markers_sh('"$HOME/.ssh/.ak.new"'))
+    run = subprocess.run(
+        [*admin_argv, "bash -s"], input=script, capture_output=True, text=True, check=False
+    )
+    info = dict(line.split("=", 1) for line in run.stdout.splitlines() if "=" in line)
+    if run.returncode != 0 or "PLAIN_KEYS" not in info:
+        say(
+            f"{WARN} {alias}: could not check for old plain-mode access "
+            f"({(run.stderr or run.stdout).strip()[-160:]}); if this host was enrolled "
+            f"without --hardened before, run `safereach unenroll {alias} --plain-only --yes`"
+        )
+        return False
+    removed = []
+    if info.get("PLAIN_KEYS", "0") != "0":
+        removed.append(f"{info['PLAIN_KEYS']} key line(s)")
+    if info.get("PLAIN_SHIM") == "removed":
+        removed.append("~/.local/bin/safereach-shim")
+    if info.get("PLAIN_POLICY") == "removed":
+        removed.append("~/.config/safereach-shim/")
+    if removed:
+        say(
+            f"{OK} {alias}: removed the old plain-mode access from your account "
+            f"({', '.join(removed)}); the diag account is now the only way in. "
+            "Restart agents that still connect the old way."
+        )
+    return True
 
 
 ENROLL_SCRIPT = r"""set -eu
@@ -1152,10 +1209,11 @@ def _enroll_hardened(
             "        The command allowlist remains the control; the proxy no longer is."
         )
     proxy_docker_host: str | None = None
-    proxy = subprocess.run(
-        # No -n here: the script itself is delivered on stdin.
-        [*ssh_command(), "-o", "BatchMode=yes", alias, "sudo -n bash -s"],
-        input=DOCKER_PROXY_SCRIPT.format(
+    proxy = sudo.run(
+        # The script is delivered on stdin (after the sudo password, when one is held).
+        [*ssh_command(), "-o", "BatchMode=yes", alias],
+        "bash -s",
+        DOCKER_PROXY_SCRIPT.format(
             proxy_port=proxy_port,
             post=1 if allow_exec else 0,
             exec_flag=1 if allow_exec else 0,
@@ -1163,9 +1221,6 @@ def _enroll_hardened(
             image=DOCKER_PROXY_IMAGE,
             socket=DOCKER_PROXY_SOCKET,
         ),
-        capture_output=True,
-        text=True,
-        check=False,
     )
     proxy_info = dict(line.split("=", 1) for line in proxy.stdout.splitlines() if "=" in line)
     if proxy_info.get("PROXY_STATUS") == "running":
@@ -1248,14 +1303,7 @@ def _enroll_hardened(
             sshd_match=SSHD_MATCH_SNIPPET,
             upload_dir=upload_dir,
         )
-        run = subprocess.run(
-            # No -n here: the script itself is delivered on stdin.
-            [*ssh_command(), "-o", "BatchMode=yes", alias, "sudo -n bash -s"],
-            input=script,
-            capture_output=True,
-            text=True,
-            check=False,
-        )
+        run = sudo.run([*ssh_command(), "-o", "BatchMode=yes", alias], "bash -s", script)
         if run.returncode != 0:
             say(f"{BAD} {alias}: hardened setup failed: {(run.stderr or run.stdout).strip()[:300]}")
             return None
@@ -1307,6 +1355,8 @@ def _enroll_hardened(
         f"audit {info.get('AUDIT', '?')}, shim {info.get('SHIM')}"
     )
     _grant_log_access(alias, [*ssh_command(), "-o", "BatchMode=yes", alias], conf, diag_user)
+    if resolved.user and resolved.user != diag_user:
+        _remove_plain_access(alias, [*ssh_command(), "-o", "BatchMode=yes", alias])
     return {
         "alias": alias,
         "hostname": resolved.hostname,
@@ -1374,7 +1424,50 @@ def _resolve_enroll_names(
     return out
 
 
+def _ensure_sudo(alias: str, args: argparse.Namespace, stdin_password: list[str]) -> bool:
+    """Make sure the hardened steps can run as root on ``alias``; ask for a password if not.
+
+    Passwordless sudo needs nothing. Otherwise the password comes from
+    --sudo-password-stdin (one line, read once for the whole run) or a local `getpass`
+    prompt, is checked with `sudo -S true`, and is held only for this run.
+    """
+    import getpass
+
+    ssh_argv = [*ssh_command(), "-o", "BatchMode=yes", alias]
+    if sudo.passwordless(ssh_argv):
+        return True
+    if args.sudo_password_stdin:
+        if not stdin_password:
+            stdin_password.append(sys.stdin.readline().rstrip("\r\n"))
+        password = stdin_password[0]
+    elif args.no_prompt or not sys.stdin.isatty():
+        say(
+            f"{BAD} {alias}: sudo needs a password there and this run cannot ask "
+            "(--no-prompt or no terminal). Run it in a terminal, or pass "
+            "--sudo-password-stdin and the password on stdin."
+        )
+        return False
+    else:
+        try:
+            password = getpass.getpass(f"[sudo] password for your account on {alias}: ")
+        except (EOFError, KeyboardInterrupt):
+            say("")
+            return False
+    if not password or not sudo.verify(ssh_argv, password):
+        say(f"{BAD} {alias}: sudo did not accept that password")
+        return False
+    sudo.set_password(ssh_argv, password)
+    return True
+
+
 def cmd_enroll(args: argparse.Namespace) -> int:
+    try:
+        return _cmd_enroll(args)
+    finally:
+        sudo.forget_all()
+
+
+def _cmd_enroll(args: argparse.Namespace) -> int:
     from . import discovery
 
     # The file this run writes is merged into, not replaced, so what it already records
@@ -1457,6 +1550,11 @@ def cmd_enroll(args: argparse.Namespace) -> int:
         say("   Pick another with --name, or rename the existing entry first.")
         return 2
     config_aliases = set(discovery.candidate_aliases())
+
+    if args.hardened:
+        held: list[str] = []
+        if not all(_ensure_sudo(a, args, held) for a in aliases):
+            return 1
 
     # Where this host's logs are, decided before anything is installed: the scan uses
     # the same SSH access enrolment does, and the answer goes into the policy written
@@ -2171,6 +2269,18 @@ def cmd_unenroll(args: argparse.Namespace) -> int:
     )
     say("  - prove the enrolled key no longer works, then drop the entry from hosts.yaml")
     say("")
+    if args.plain_only:
+        plain = PLAIN_CLEANUP_SCRIPT.format(strip=strip_user)
+        say(f"Removing only plain-mode access from {alias}: our key line in your account's")
+        say("authorized_keys, ~/.local/bin/safereach-shim and ~/.config/safereach-shim/.")
+        say("The hardened setup (diag account, /etc/safereach, proxy) and hosts.yaml stay.")
+        if args.dry_run:
+            say(plain)
+            return 0
+        if not args.yes:
+            say("This modifies a remote host. Re-run with --yes to proceed (or --dry-run).")
+            return 1
+        return 0 if _remove_plain_access(alias, _admin_ssh_argv(host, alias, args)) else 1
     if args.dry_run:
         say("--- as the connecting account ---")
         say(user_script)
@@ -2774,6 +2884,40 @@ def _ssh_base(args: argparse.Namespace, host: HostConfig, settings: Settings) ->
     return [*ssh_command(), "-p", str(port), f"{args.admin_user}@{host.hostname}"]
 
 
+def _provision_target(
+    host: HostConfig, settings: Settings, args: argparse.Namespace
+) -> tuple[str, int, str, str] | str:
+    """``(hostname, port, admin user, diag user)`` for provision, or why it cannot run.
+
+    An ssh-config entry has no hostname or user of its own (both None in hosts.yaml), so
+    they come from ``ssh -G``; 0.5.2 interpolated them as the string "None" and planned
+    to create a user called None. The diag account is never the admin's own account.
+    """
+    from . import discovery
+
+    if host.uses_ssh_config and host.ssh_config_host:
+        r = discovery.resolve_alias(host.ssh_config_host)
+        hostname, port, admin = r.hostname, r.port, r.user
+        default_diag = "diag"
+    else:
+        hostname, port, admin = host.hostname, host.ssh_port(settings.defaults), args.admin_user
+        default_diag = host.user if host.user and host.user != admin else "diag"
+    diag = args.diag_user or default_diag
+    missing = [
+        what
+        for what, value in (("address", hostname), ("admin user", admin), ("diag user", diag))
+        if not value or str(value) == "None"
+    ]
+    if missing:
+        return f"could not resolve the {' and '.join(missing)} for {host.alias}"
+    if diag == admin:
+        return (
+            f"the diag account would be {diag!r}, your own admin account; "
+            "pass --diag-user with a dedicated name (default: diag)"
+        )
+    return str(hostname), int(port or 22), str(admin), str(diag)
+
+
 def cmd_provision(args: argparse.Namespace) -> int:
     settings = load_settings(args.config)
     try:
@@ -2782,6 +2926,55 @@ def cmd_provision(args: argparse.Namespace) -> int:
         say(f"{BAD} {exc}")
         return 2
 
+    target = _provision_target(host, settings, args)
+    if isinstance(target, str):
+        say(f"{BAD} {target}. Nothing was changed.")
+        return 2
+    hostname, port_n, admin, diag = target
+
+    if host.uses_ssh_config and host.ssh_config_host:
+        # One implementation: an ssh-config host is provisioned exactly as
+        # `enroll <alias> --hardened` would do it, through the same alias, and its
+        # hosts.yaml entry is replaced (merged) with the hardened connection.
+        say(f"About to provision {host.alias} ({admin}@{hostname}:{port_n}) via ssh alias")
+        say(f"{host.ssh_config_host!r}, as `enroll {host.ssh_config_host} --hardened` would:")
+        say(f"  - create unprivileged user {diag!r}, add to systemd-journal and adm")
+        say("  - install /usr/local/bin/safereach-shim and /etc/safereach/config.json")
+        say("  - read-only docker proxy, exact-match sudoers, sshd Match block")
+        say(f"  - remove the old plain-mode key line and shim from {admin!r}, if any")
+        say(f"  - update {host.alias!r} in hosts.yaml to connect as {diag!r}")
+        say("")
+        if args.dry_run:
+            return 0
+        if not args.yes:
+            say(
+                "This modifies a remote host. Re-run with --yes to proceed (or --dry-run to inspect)."
+            )
+            return 1
+        enroll_args = build_parser().parse_args(
+            [
+                *(["--config", str(settings.source_path)] if settings.source_path else []),
+                "enroll",
+                host.ssh_config_host,
+                "--hardened",
+                "--name",
+                host.alias,
+                "--diag-user",
+                diag,
+                "--no-discover",
+                *(["--no-prompt"] if not sys.stdin.isatty() else []),
+                *(["--sudo-password-stdin"] if args.sudo_password_stdin else []),
+                *[
+                    a
+                    for e in sorted(host.elevated)
+                    if e in ELEVATED_RECIPES
+                    for a in ("--elevated", e)
+                ],
+            ]
+        )
+        return cmd_enroll(enroll_args)
+
+    host = host.model_copy(update={"user": diag})
     pub = Path(str(host.expanded_key()) + ".pub")
     if not pub.is_file():
         say(f"{BAD} public key {pub} not found (expected alongside the private key)")
@@ -3229,6 +3422,12 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p.add_argument("--diag-user", default="diag", help="account name for --hardened")
     p.add_argument(
+        "--sudo-password-stdin",
+        action="store_true",
+        help="--hardened on a host whose sudo needs a password: read it from the first "
+        "line of stdin instead of prompting (it is never put in argv or a file)",
+    )
+    p.add_argument(
         "--proxy-port", type=int, default=2375, help="localhost port for the docker proxy"
     )
     p.add_argument(
@@ -3311,6 +3510,12 @@ def build_parser() -> argparse.ArgumentParser:
         default=os.environ.get("USER", "root"),
         help="account with sudo, used as admin@hostname when no alias resolves to the host",
     )
+    p.add_argument(
+        "--plain-only",
+        action="store_true",
+        help="remove only the plain-mode key line and user-local shim from your account, "
+        "keeping the hardened setup and the hosts.yaml entry",
+    )
     p.add_argument("--remove-user", action="store_true", help="delete the diag account too")
     p.add_argument("--purge-log", action="store_true", help="delete the host audit log too")
     p.add_argument(
@@ -3387,6 +3592,16 @@ def build_parser() -> argparse.ArgumentParser:
         "--admin-user",
         default=os.environ.get("USER", "root"),
         help="the account with sudo on the target (NOT the diag user)",
+    )
+    p.add_argument(
+        "--diag-user",
+        default=None,
+        help="the unprivileged account to create (default: diag; never your own account)",
+    )
+    p.add_argument(
+        "--sudo-password-stdin",
+        action="store_true",
+        help="read the admin account's sudo password from stdin (ssh-config hosts)",
     )
     p.add_argument("--yes", action="store_true", help="proceed without confirmation")
     p.add_argument("--dry-run", action="store_true", help="print what would run")
