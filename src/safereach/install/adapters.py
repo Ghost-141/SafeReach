@@ -494,16 +494,23 @@ def server_processes() -> list[tuple[int, str, str]]:
     """
     try:
         proc = subprocess.run(
-            ["ps", "-axo", "pid=,command="], capture_output=True, text=True, timeout=10, check=False
+            ["ps", "-axo", "pid=,ppid=,command="],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
         )
     except (OSError, subprocess.TimeoutExpired):
         return []
     me, parent = os.getpid(), os.getppid()
     out: list[tuple[int, str, str]] = []
+    parents: dict[int, int] = {}
     for line in proc.stdout.splitlines():
-        pid_s, _, command = line.strip().partition(" ")
+        pid_s, _, rest = line.strip().partition(" ")
+        ppid_s, _, command = rest.strip().partition(" ")
         if not pid_s.isdigit() or int(pid_s) in (me, parent) or "safereach" not in command:
             continue
+        parents[int(pid_s)] = int(ppid_s) if ppid_s.isdigit() else 0
         words = command.split()
         for i, word in enumerate(words):
             pin = _PIN.search(" " + word)
@@ -513,4 +520,18 @@ def server_processes() -> list[tuple[int, str, str]]:
                 version = pin.group(1) if pin else _installed_version(word)
                 out.append((int(pid_s), version, command))
                 break
-    return out
+    # `uvx safereach@X` execs or spawns the real server; one agent's server is one entry.
+    # Keep the launcher (it carries the pinned version) and drop a child under it.
+    listed = {pid for pid, _v, _c in out}
+    kept = [row for row in out if parents.get(row[0]) not in listed]
+    by_pid = {pid: v for pid, v, _c in out}
+    return [
+        (
+            pid,
+            v
+            if v != "?"
+            else next((by_pid[c] for c, p in parents.items() if p == pid and c in by_pid), v),
+            c,
+        )
+        for pid, v, c in kept
+    ]

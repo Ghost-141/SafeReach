@@ -93,11 +93,13 @@ def test_server_processes_reads_versions(monkeypatch: pytest.MonkeyPatch, tmp_pa
     (env / "lib/python3.13/site-packages/safereach-0.5.0.dist-info").mkdir(parents=True)
     ps = "\n".join(
         [
-            "101 uv tool uvx safereach@0.5.2",
-            f"102 {env}/bin/python {env}/bin/safereach",
-            "103 uvx safereach@0.5.2 doctor",  # a subcommand, not a server
-            "104 /usr/bin/python3 -m safereach --config /x/hosts.yaml",
-            "105 vim safereach.md",
+            "101 1 uv tool uvx safereach@0.5.2",
+            f"102 1 {env}/bin/python {env}/bin/safereach",
+            "103 1 uvx safereach@0.5.2 doctor",  # a subcommand, not a server
+            "104 1 /usr/bin/python3 -m safereach --config /x/hosts.yaml",
+            "105 1 vim safereach.md",
+            "106 1 uvx safereach@0.4.0",
+            f"107 106 {env}/bin/python {env}/bin/safereach",  # 106's child: one server
         ]
     )
 
@@ -106,7 +108,7 @@ def test_server_processes_reads_versions(monkeypatch: pytest.MonkeyPatch, tmp_pa
 
     monkeypatch.setattr(ad.subprocess, "run", fake_run)
     found = {pid: version for pid, version, _ in ad.server_processes()}
-    assert found == {101: "0.5.2", 102: "0.5.0", 104: "?"}
+    assert found == {101: "0.5.2", 102: "0.5.0", 104: "?", 106: "0.4.0"}
 
 
 def test_doctor_processes_flags_older_servers(
