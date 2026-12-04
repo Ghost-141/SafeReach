@@ -293,3 +293,24 @@ def test_hostlogs_policy_reads_the_user_policy(tmp_path: Path) -> None:
         ["env", f"HOME={empty}", "sh", "-c"], "policy", {}, sudo=False
     )
     assert code == 0 and res["log_sources"] == {} and res["policy"] is None
+
+
+def test_explicit_name_of_the_same_machine_replaces_it(tmp_path: Path, stub_remote) -> None:
+    """Re-enrolling through another alias (another admin) with --name <its key>."""
+    path = tmp_path / "hosts.yaml"
+    path.write_text(
+        THREE_HOSTS.replace("hostname: 10.0.0.5", "hostname: dgx.example"), encoding="utf-8"
+    )
+    assert _enroll(path, "dgx", "--hardened", "--name", "db") == 0
+    text = path.read_text(encoding="utf-8")
+    assert set(hostsfile.entries(text)) == {"web", "db", "cache"}
+    assert "user: diag" in _block(text, "db")
+
+
+def test_doctor_offline_accepts_a_host_with_no_key(tmp_path: Path) -> None:
+    """A hand-written entry without `key:` (ssh-agent) crashed doctor before 0.5.3."""
+    path = tmp_path / "hosts.yaml"
+    path.write_text("hosts:\n  other:\n    hostname: 192.0.2.10\n    user: someone\n")
+    path.chmod(0o600)
+    args = build_parser().parse_args(["--config", str(path), "doctor", "--offline"])
+    cli.cmd_doctor(args)  # must not raise

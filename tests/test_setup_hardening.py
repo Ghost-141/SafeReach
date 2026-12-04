@@ -110,11 +110,7 @@ def test_password_from_stdin_is_verified_and_held(monkeypatch: pytest.MonkeyPatc
     monkeypatch.setattr(sudo, "passwordless", lambda argv: False)
     checked: list[str] = []
     monkeypatch.setattr(sudo, "verify", lambda argv, pw: checked.append(pw) or True)
-    monkeypatch.setattr(
-        "sys.stdin", SimpleNamespace(readline=lambda: "s3cret\n", isatty=lambda: False)
-    )
-    held: list[str] = []
-    assert cli._ensure_sudo("dgx", _enroll_args("--sudo-password-stdin"), held)
+    assert cli._ensure_sudo("dgx", _enroll_args("--sudo-password-stdin"), ["s3cret"])
     assert checked == ["s3cret"]
     assert sudo.has_password([*cli.ssh_command(), "-o", "BatchMode=yes", "dgx"])
 
@@ -131,10 +127,7 @@ def test_no_prompt_keeps_failing_fast(
 def test_wrong_password_is_refused(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(sudo, "passwordless", lambda argv: False)
     monkeypatch.setattr(sudo, "verify", lambda argv, pw: False)
-    monkeypatch.setattr(
-        "sys.stdin", SimpleNamespace(readline=lambda: "nope\n", isatty=lambda: False)
-    )
-    assert not cli._ensure_sudo("dgx", _enroll_args("--sudo-password-stdin"), [])
+    assert not cli._ensure_sudo("dgx", _enroll_args("--sudo-password-stdin"), ["nope"])
     assert not sudo._PASSWORDS
 
 
@@ -305,3 +298,53 @@ def test_provision_of_an_ssh_config_host_goes_through_hardened_enroll(
     args = seen["args"]
     assert args.hosts == ["dgx"] and args.hardened and args.name == "dgx"
     assert args.diag_user == "diag" and args.config == str(path)
+
+
+def test_password_is_read_before_any_ssh_runs(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Found end to end: the passwordless probe's ssh swallowed the stdin password."""
+    order: list[str] = []
+    monkeypatch.setattr(
+        "sys.stdin",
+        SimpleNamespace(readline=lambda: order.append("read") or "pw\n", isatty=lambda: False),
+    )
+
+    def probe(argv):
+        order.append("ssh")
+        return False
+
+    monkeypatch.setattr(sudo, "passwordless", probe)
+    monkeypatch.setattr(sudo, "verify", lambda argv, pw: pw == "pw")
+
+    class Reached(Exception):
+        pass
+
+    def stop(*a, **k):
+        raise Reached
+
+    monkeypatch.setattr(cli, "_resolve_enroll_names", stop)
+    args = build_parser().parse_args(
+        [
+            "--config",
+            "/nonexistent/h.yaml",
+            "enroll",
+            "dgx",
+            "--hardened",
+            "--no-prompt",
+            "--sudo-password-stdin",
+        ]
+    )
+    with pytest.raises(Reached):
+        cli.cmd_enroll(args)
+    assert order == ["read"], "stdin was not read first"
+
+
+def test_passwordless_probe_does_not_inherit_stdin(monkeypatch: pytest.MonkeyPatch) -> None:
+    seen: dict = {}
+
+    def fake_run(cmd, **kw):
+        seen.update(kw)
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    monkeypatch.setattr(sudo.subprocess, "run", fake_run)
+    sudo.passwordless(["ssh", "dgx"])
+    assert seen.get("stdin") is subprocess.DEVNULL

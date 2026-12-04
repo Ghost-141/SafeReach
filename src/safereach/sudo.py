@@ -110,8 +110,15 @@ def _text(data: bytes | str | None) -> str:
 
 def passwordless(ssh_argv: list[str]) -> bool:
     """Whether ``sudo -n true`` works for the account ``ssh_argv`` reaches."""
+    # stdin closed: an ssh client forwards its stdin to the remote side, and this one
+    # would otherwise swallow a password waiting there for --sudo-password-stdin.
     proc = subprocess.run(
-        [*ssh_argv, "sudo -n true"], capture_output=True, text=True, check=False, timeout=60
+        [*ssh_argv, "sudo -n true"],
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=60,
     )
     return proc.returncode == 0
 

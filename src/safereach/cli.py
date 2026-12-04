@@ -1440,9 +1440,7 @@ def _ensure_sudo(alias: str, args: argparse.Namespace, stdin_password: list[str]
     if sudo.passwordless(ssh_argv):
         return True
     if args.sudo_password_stdin:
-        if not stdin_password:
-            stdin_password.append(sys.stdin.readline().rstrip("\r\n"))
-        password = stdin_password[0]
+        password = stdin_password[0] if stdin_password else ""
     elif args.no_prompt or not sys.stdin.isatty():
         say(
             f"{BAD} {alias}: sudo needs a password there and this run cannot ask "
@@ -1472,6 +1470,11 @@ def cmd_enroll(args: argparse.Namespace) -> int:
 
 def _cmd_enroll(args: argparse.Namespace) -> int:
     from . import discovery
+
+    # Read first, before any ssh runs: an ssh client forwards the stdin it inherits.
+    stdin_password: list[str] = []
+    if getattr(args, "sudo_password_stdin", False):
+        stdin_password.append(sys.stdin.readline().rstrip("\r\n"))
 
     # The file this run writes is merged into, not replaced, so what it already records
     # about a host (log sources, log paths, its name) is read from that same file.
@@ -1545,6 +1548,16 @@ def _cmd_enroll(args: argparse.Namespace) -> int:
     )
     taken = {k for k in dest_hosts if k not in set(replaces.values())}
     clash = [a for a in aliases if chosen_names[a] in taken and not args.replace]
+    if args.name and clash:
+        # An explicit --name for an entry that points at the same machine is a
+        # re-enrolment through another alias (another admin account, say): replace it.
+        a, key = clash[0], chosen_names[clash[0]]
+        if dest_hosts[key].get("hostname") and (
+            dest_hosts[key].get("hostname") == discovery.resolve_alias(a).hostname
+        ):
+            say(f"   {a}: replacing the existing entry {key!r} (same machine)")
+            replaces[a] = key
+            clash = []
     if clash:
         for a in clash:
             say(
@@ -1554,10 +1567,8 @@ def _cmd_enroll(args: argparse.Namespace) -> int:
         return 2
     config_aliases = set(discovery.candidate_aliases())
 
-    if args.hardened:
-        held: list[str] = []
-        if not all(_ensure_sudo(a, args, held) for a in aliases):
-            return 1
+    if args.hardened and not all(_ensure_sudo(a, args, stdin_password) for a in aliases):
+        return 1
 
     # Where this host's logs are, decided before anything is installed: the scan uses
     # the same SSH access enrolment does, and the answer goes into the policy written
@@ -2553,14 +2564,16 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     # Keys and known_hosts, checked locally before any network work.
     for alias, host in settings.hosts.items():
         key = host.expanded_key()
-        if not key.is_file():
-            say(f"{BAD} {alias}: key {key} not found")
-            problems += 1
-            continue
-        mode = stat.S_IMODE(key.stat().st_mode)
-        if mode & 0o077:
-            say(f"{WARN} {alias}: key {key} is mode {mode:04o}; ssh may refuse it")
-            problems += 1
+        # No `key:` means ssh-agent or the default identities: no file to check.
+        if key is not None:
+            if not key.is_file():
+                say(f"{BAD} {alias}: key {key} not found")
+                problems += 1
+                continue
+            mode = stat.S_IMODE(key.stat().st_mode)
+            if mode & 0o077:
+                say(f"{WARN} {alias}: key {key} is mode {mode:04o}; ssh may refuse it")
+                problems += 1
         kh = host.expanded_known_hosts(settings.defaults)
         if not kh.is_file():
             say(f"{BAD} {alias}: known_hosts {kh} not found — host keys cannot be verified")

@@ -1,0 +1,301 @@
+"""End to end for 0.5.3: the setup and upgrade fixes, on a real host.
+
+The path an operator actually took in the 0.5.2 rollout, run for real against the rig:
+a hosts.yaml that already holds another host, a plain enrolment, a log source added with
+`logs add` that hosts.yaml then loses, a hardened re-enrolment over the plain one, and a
+second admin account whose sudo wants a password. Each step checks the thing that went
+wrong live: the file kept its other hosts, the host-only source survived, the old
+plain-mode access is gone, and the password went nowhere but sudo.
+
+    SAFEREACH_E2E=1 uv run pytest tests/e2e/test_setup_upgrade.py -v
+"""
+
+from __future__ import annotations
+
+import os
+import subprocess
+import sys
+import textwrap
+from pathlib import Path
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from e2e import rig  # noqa: E402
+
+pytestmark = pytest.mark.skipif(
+    os.environ.get("SAFEREACH_E2E") != "1" or not rig.docker_available(),
+    reason="set SAFEREACH_E2E=1 with Docker available to run the end-to-end suite",
+)
+
+SUDO_PASSWORD = "Pa55-e2e-sudo-7f3c"
+OPS2_ALIAS = "e2e-ops2"
+
+OTHER_HOST = """\
+# Hand-written fleet file. These comments and the other host must survive.
+
+defaults:
+  audit_log: ~/.local/state/safereach/audit.jsonl
+
+hosts:
+  # a host enrolled from somewhere else
+  other-box:
+    hostname: 192.0.2.10
+    user: someone
+    description: "kept by the merge"
+"""
+
+OTHER_BLOCK = """\
+  # a host enrolled from somewhere else
+  other-box:
+    hostname: 192.0.2.10
+    user: someone
+    description: "kept by the merge"
+"""
+
+
+@pytest.fixture(scope="module")
+def host(tmp_path_factory: pytest.TempPathFactory) -> rig.Host:
+    home = tmp_path_factory.mktemp("e2e-upgrade-home")
+    h = rig.up(home)
+    # A second admin account whose sudo asks for a password, reachable by the same key.
+    h.exec(
+        "bash",
+        "-c",
+        "useradd -m -s /bin/bash ops2 "
+        f"&& echo 'ops2:{SUDO_PASSWORD}' | chpasswd "
+        "&& echo 'ops2 ALL=(ALL) ALL' > /etc/sudoers.d/ops2 && chmod 0440 /etc/sudoers.d/ops2 "
+        "&& install -d -o ops2 -g ops2 -m 0700 /home/ops2/.ssh "
+        "&& install -o ops2 -g ops2 -m 0600 /home/ops/.ssh/authorized_keys "
+        "/home/ops2/.ssh/authorized_keys",
+    )
+    cfg = home / ".ssh" / "config"
+    cfg.write_text(
+        cfg.read_text()
+        + textwrap.dedent(
+            f"""\
+
+            Host {OPS2_ALIAS}
+                HostName 127.0.0.1
+                Port {h.port}
+                User ops2
+                IdentityFile {h.admin_key}
+                IdentitiesOnly yes
+                UserKnownHostsFile {home / ".ssh" / "known_hosts"}
+                StrictHostKeyChecking yes
+            """
+        )
+    )
+    hosts_yaml = home / ".config" / "safereach" / "hosts.yaml"
+    hosts_yaml.parent.mkdir(parents=True, exist_ok=True)
+    hosts_yaml.write_text(OTHER_HOST)
+    hosts_yaml.chmod(0o600)
+    yield h
+    rig.down()
+
+
+def _hosts_yaml(host: rig.Host) -> Path:
+    return host.home / ".config" / "safereach" / "hosts.yaml"
+
+
+def _safereach(host: rig.Host, *args: str, stdin: str | None = None) -> tuple[int, str]:
+    proc = subprocess.run(
+        [sys.executable, "-m", "safereach", *args],
+        env={**host.env, "COLUMNS": "400"},  # no line-wrapping inside asserted phrases
+        input=stdin,
+        capture_output=True,
+        text=True,
+        timeout=600,
+        check=False,
+    )
+    return proc.returncode, proc.stdout + proc.stderr
+
+
+def _key_blob(host: rig.Host) -> str:
+    pub = host.home / ".config" / "safereach" / "keys" / "id_ed25519_safereach.pub"
+    return pub.read_text().split()[1]
+
+
+# --------------------------------------------------------------------------------------
+# Items 1 and 9: a plain enrolment merges, and says what the account cannot read
+# --------------------------------------------------------------------------------------
+
+
+def test_plain_enrol_keeps_the_other_host(host: rig.Host) -> None:
+    code, out = _safereach(host, "enroll", host.alias, "--no-prompt")
+    assert code == 0, out
+    text = _hosts_yaml(host).read_text()
+    assert OTHER_BLOCK in text, "the other host was rewritten or dropped"
+    assert text.startswith("# Hand-written fleet file.")
+    assert f"ssh_config_host: {host.alias}" in text
+    assert "1 kept (other-box)" in out
+    assert list(_hosts_yaml(host).parent.glob("hosts.yaml.bak-*")), "no backup"
+    # ops is not in the docker group, so the scan says so and names the safe fix.
+    assert f"enroll {host.alias} --hardened" in out and "can't read Docker" in out
+    assert "usermod" not in out
+
+
+def test_plain_enrol_works(host: rig.Host) -> None:
+    key = host.home / ".config" / "safereach" / "keys" / "id_ed25519_safereach"
+    assert host.ssh("@ping", key=key).returncode == 0
+    assert _key_blob(host) in host.exec("cat", "/home/ops/.ssh/authorized_keys")
+
+
+# --------------------------------------------------------------------------------------
+# Item 2: a source on the host but missing from hosts.yaml survives re-enrolment
+# --------------------------------------------------------------------------------------
+
+
+def test_logs_add_then_hosts_yaml_loses_it(host: rig.Host) -> None:
+    code, out = _safereach(host, "logs", "add", host.alias, "appj=journal:app.service")
+    assert code == 0, out
+    assert "after a restart" in out
+    assert "appj" in host.exec("cat", "/home/ops/.config/safereach-shim/config.json")
+    # What happened live: hosts.yaml no longer has it, the host still does.
+    path = _hosts_yaml(host)
+    path.write_text(
+        "".join(
+            line
+            for line in path.read_text().splitlines(keepends=True)
+            if "appj" not in line and "log_sources:" not in line
+        )
+    )
+    assert "appj" not in path.read_text()
+
+
+# --------------------------------------------------------------------------------------
+# Items 1, 2, 4b: hardened over plain
+# --------------------------------------------------------------------------------------
+
+
+def test_hardened_over_plain(host: rig.Host) -> None:
+    code, out = _safereach(host, "enroll", host.alias, "--hardened", "--no-prompt")
+    assert code == 0, out
+    text = _hosts_yaml(host).read_text()
+
+    # Item 1: merged, not replaced.
+    assert OTHER_BLOCK in text
+    assert "user: diag" in text and f"ssh_config_host: {host.alias}" not in text
+    # Item 2: the source only the host knew about is kept, and said so.
+    assert "keeping 1 log source(s) the host has but hosts.yaml does not: appj" in out
+    assert "appj:" in text
+    assert "appj" in host.exec("cat", "/etc/safereach/config.json")
+    # Item 4b: the admin account's plain-mode access is gone, the rest is untouched.
+    assert "removed the old plain-mode access" in out
+    ak = host.exec("cat", "/home/ops/.ssh/authorized_keys")
+    assert _key_blob(host) not in ak
+    assert "e2e-admin" in ak, "the admin's own key line was removed"
+    assert host.exec("ls", "-a", "/home/ops/.local/bin/", check=False).count("safereach") == 0
+    assert host.ssh("true").returncode == 0, "the admin lost access"
+
+    # And the one way in that is left works.
+    key = host.home / ".config" / "safereach" / "keys" / "id_ed25519_safereach"
+    assert host.ssh("@ping", user="diag", key=key).returncode == 0
+    assert host.ssh("@ping", key=key).returncode != 0, "the plain-mode key still works"
+
+
+def test_plain_reenrol_of_the_hardened_host_is_refused(host: rig.Host) -> None:
+    before = _hosts_yaml(host).read_text()
+    code, out = _safereach(host, "enroll", host.alias, "--no-prompt", "--no-discover")
+    assert code == 2, out
+    assert "would switch the agent to your own account" in out
+    assert _hosts_yaml(host).read_text() == before
+    # Nothing was reinstalled for ops either.
+    assert _key_blob(host) not in host.exec("cat", "/home/ops/.ssh/authorized_keys")
+
+
+def test_unenroll_plain_only_is_a_no_op_now(host: rig.Host) -> None:
+    code, out = _safereach(
+        host, "unenroll", host.alias, "--plain-only", "--yes", "--via", host.alias
+    )
+    assert code == 0, out
+    assert "removed the old plain-mode access" not in out
+    assert "user: diag" in _hosts_yaml(host).read_text()
+
+
+def test_doctor_sees_the_hardened_host(host: rig.Host) -> None:
+    code, out = _safereach(host, "doctor")
+    assert f"{host.alias}" in out and "reachable, shim 1e1bfc69aca4" in out, out
+    assert "other-box" in out  # still in the file, unreachable on purpose
+
+
+# --------------------------------------------------------------------------------------
+# Item 4: a sudo password, through stdin
+# --------------------------------------------------------------------------------------
+
+
+def test_password_sudo_without_a_way_to_ask_fails_fast(host: rig.Host) -> None:
+    code, out = _safereach(
+        host, "enroll", OPS2_ALIAS, "--hardened", "--no-prompt", "--name", host.alias
+    )
+    assert code == 1, out
+    assert "sudo needs a password" in out and "--sudo-password-stdin" in out
+
+
+def test_wrong_password_is_refused(host: rig.Host) -> None:
+    code, out = _safereach(
+        host,
+        "enroll",
+        OPS2_ALIAS,
+        "--hardened",
+        "--no-prompt",
+        "--name",
+        host.alias,
+        "--sudo-password-stdin",
+        stdin="not-the-password\n",
+    )
+    assert code == 1, out
+    assert "sudo did not accept that password" in out
+    assert "not-the-password" not in out
+
+
+def test_hardened_reenrol_through_a_password_sudo_account(host: rig.Host) -> None:
+    code, out = _safereach(
+        host,
+        "enroll",
+        OPS2_ALIAS,
+        "--hardened",
+        "--no-prompt",
+        "--name",
+        host.alias,
+        "--sudo-password-stdin",
+        stdin=SUDO_PASSWORD + "\n",
+    )
+    assert code == 0, out
+    assert SUDO_PASSWORD not in out
+    assert f"replacing the existing entry {host.alias!r} (same machine)" in out
+    text = _hosts_yaml(host).read_text()
+    assert OTHER_BLOCK in text and "appj:" in text, "the re-enrolment lost something"
+    # The root-only steps ran: the policy was rewritten and is still root:diag 0640.
+    assert host.exec("stat", "-c", "%U:%G %a", "/etc/safereach/config.json").strip() == (
+        "root:diag 640"
+    )
+    # The password never reached a log on the host: not sudo's, not the journal.
+    logs = host.exec(
+        "bash",
+        "-c",
+        "journalctl --no-pager 2>/dev/null; cat /var/log/auth.log 2>/dev/null",
+        check=False,
+    )
+    assert "sudo" in logs, "the check is vacuous: sudo's own log line is missing"
+    assert SUDO_PASSWORD not in logs
+    assert SUDO_PASSWORD not in host.exec(
+        "bash", "-c", "cat /home/ops2/.bash_history 2>/dev/null; true"
+    )
+    key = host.home / ".config" / "safereach" / "keys" / "id_ed25519_safereach"
+    assert host.ssh("@ping", user="diag", key=key).returncode == 0
+
+
+# --------------------------------------------------------------------------------------
+# Item 3: provision on an ssh-config host
+# --------------------------------------------------------------------------------------
+
+
+def test_provision_plan_for_an_ssh_config_host(host: rig.Host, tmp_path: Path) -> None:
+    cfg = tmp_path / "hosts.yaml"
+    cfg.write_text(f"hosts:\n  viacfg:\n    ssh_config_host: {host.alias}\n")
+    cfg.chmod(0o600)
+    code, out = _safereach(host, "--config", str(cfg), "provision", "viacfg", "--dry-run")
+    assert code == 0, out
+    assert f"{rig.ADMIN}@127.0.0.1:{host.port}" in out
+    assert "'diag'" in out and "None" not in out
