@@ -135,7 +135,14 @@ def cmd_install(args: argparse.Namespace) -> int:
     say(f"   server command: {spec.command} {' '.join(spec.args)}".rstrip())
 
     failures = 0
+    restart: list[str] = []
+    wanted = ad.pinned_version(spec.as_dict())
     for adapter in targets:
+        if adapter.name == "claude-desktop" and not args.remove and ad.desktop_running():
+            say(
+                f"{WARN} Claude Desktop is running: quit it (⌘Q) first, or it may write its "
+                "old settings back over this change."
+            )
         try:
             result = ad.apply(adapter, spec, remove=args.remove)
         except Exception as exc:  # noqa: BLE001 - report and continue to other agents
@@ -143,12 +150,32 @@ def cmd_install(args: argparse.Namespace) -> int:
             failures += 1
             continue
         mark = BAD if result.startswith(("failed", "timed out")) else OK
+        if mark == OK and not args.remove:
+            # Read it back: a write returning is not the agent's config saying so.
+            reg = ad.read_registration(adapter)
+            if reg.state == "absent":
+                mark, result = BAD, f"{result}, but its config has no safereach entry afterwards"
+            elif reg.state == "registered" and wanted and reg.version != wanted:
+                mark, result = BAD, f"{result}, but its config says {reg.version or 'unpinned'}"
+            elif reg.state == "registered":
+                result += f" (reads back as {reg.version or 'unpinned'})"
         if mark == BAD:
             failures += 1
+        elif result.startswith(("added", "updated", "registered", "removed")):
+            restart.append(adapter.label)
         say(f"{mark} {adapter.label}: {result}")
 
-    if not args.remove and failures == 0:
-        say("\nRestart your agent to pick up the new server.")
+    if restart:
+        say(f"\nRestart {', '.join(restart)} to pick up the change.")
+    if not args.remove:
+        older = sorted(
+            {v for _pid, v, _cmd in ad.server_processes() if v not in ("?", __version__)}
+        )
+        if older:
+            say(
+                f"{WARN} safereach servers from {', '.join(older)} are still running: restart "
+                "the agents that started them (`safereach doctor --processes` lists them)."
+            )
     return 1 if failures else 0
 
 
@@ -172,8 +199,8 @@ DISCOVER_HEADER = """\
 #
 #   To harden a host — dedicated unprivileged account, plus a remote validator behind an
 #   SSH forced command that the agent cannot reach or bypass:
-#       safereach provision <alias> --admin-user <you>
-#   then delete that host's `require_shim: false` line below.
+#       safereach enroll <alias> --hardened
+#   which replaces that host's entry below with the hardened connection.
 """
 
 
@@ -1655,7 +1682,13 @@ def _write_hosts_file(
 
 
 def _next_steps_after_enroll() -> None:
-    say("Next:  safereach install")
+    """Suggest `install` only when an agent needs it; otherwise say what does."""
+    missing = _agents_needing_install()
+    if missing:
+        say(f"Next:  safereach install    ({', '.join(missing)} not on {__version__})")
+        say("       then restart your agents.")
+    else:
+        say("Next:  restart your agents to pick up the new hosts.")
 
 
 # --------------------------------------------------------------------------------------
@@ -2324,6 +2357,59 @@ def cmd_hosts(args: argparse.Namespace) -> int:
     return 0
 
 
+def _agent_rows() -> list[tuple[str, str, str]]:
+    """``(marker, agent, detail)`` for every detected agent's safereach registration.
+
+    "registered" alone hid the real problem in 0.5.2: Claude Desktop was registered, but
+    pinned to 0.5.0. A pin to another version is a problem; no pin is a warning.
+    """
+    rows = []
+    for adapter in ad.detect_all():
+        reg = ad.read_registration(adapter)
+        if reg.state == "unknown":
+            continue  # registered through a CLI whose config this tool does not read
+        if reg.state == "unreadable":
+            rows.append((WARN, adapter.label, f"could not read {reg.path}"))
+        elif reg.state == "absent":
+            rows.append(("  ", adapter.label, "not registered"))
+        elif reg.version == __version__:
+            rows.append((OK, adapter.label, f"registered ({reg.version})"))
+        elif reg.version:
+            rows.append(
+                (
+                    BAD,
+                    adapter.label,
+                    f"registered ({reg.version} — this is {__version__}; run `safereach install`)",
+                )
+            )
+        else:
+            rows.append(
+                (WARN, adapter.label, f"registered, unpinned ({reg.command}); version unknown")
+            )
+    return rows
+
+
+def _agents_needing_install() -> list[str]:
+    """Agents that are detected but not registered, or registered to another version."""
+    return [label for marker, label, detail in _agent_rows() if marker in (BAD, "  ")]
+
+
+def _report_processes() -> int:
+    """`doctor --processes`: running safereach servers, and which are older than this."""
+    procs = ad.server_processes()
+    if not procs:
+        say("   no running safereach servers found")
+        return 0
+    stale = 0
+    for pid, version, _command in procs:
+        if version not in ("?", __version__):
+            stale += 1
+            say(f"{BAD} server pid {pid}: safereach {version} — restart that agent")
+        else:
+            say(f"{OK if version == __version__ else '  '} server pid {pid}: safereach {version}")
+    return stale
+
+
 def cmd_doctor(args: argparse.Namespace) -> int:
     problems = 0
 
@@ -2367,19 +2453,13 @@ def cmd_doctor(args: argparse.Namespace) -> int:
             say(f"{BAD} {alias}: known_hosts {kh} not found — host keys cannot be verified")
             problems += 1
 
-    # Agent registrations.
-    for adapter in ad.detect_all():
-        path = adapter.config_path()
-        if path and path.is_file():
-            try:
-                data = json.loads(path.read_text(encoding="utf-8") or "{}")
-                registered = ad.SERVER_KEY in (data.get(adapter.root_key) or {})
-            except Exception:  # noqa: BLE001
-                registered = False
-            say(
-                f"{OK if registered else '  '} {adapter.label}: "
-                f"{'registered' if registered else 'not registered'}"
-            )
+    # Agent registrations, and which version each one will actually launch.
+    for marker, label, detail in _agent_rows():
+        say(f"{marker} {label}: {detail}")
+        if marker == BAD:
+            problems += 1
+    if args.processes:
+        problems += _report_processes()
 
     if args.offline:
         say("\n(skipping connectivity checks: --offline)")
@@ -2559,8 +2639,11 @@ def cmd_logs(args: argparse.Namespace) -> int:
         return 1
     path = settings.source_path or DEFAULT_CONFIG_PATH
     key = next(k for k, h in settings.hosts.items() if h is host)
-    path.write_text(_set_host_log_sources(path.read_text(encoding="utf-8"), key, sources))
+    text = _set_host_log_sources(path.read_text(encoding="utf-8"), key, sources)
+    hostsfile.backup(path)
+    hostsfile.atomic_write(path, text)
     say(f"{OK} {host.alias}: {len(sources)} log source(s); hosts.yaml updated")
+    say("   Running agents see this after a restart.")
     return 0
 
 
@@ -3275,6 +3358,11 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = sub.add_parser("doctor", help="verify config, keys, connectivity and shim versions")
     p.add_argument("--offline", action="store_true", help="skip network checks")
+    p.add_argument(
+        "--processes",
+        action="store_true",
+        help="also list running safereach servers and flag ones older than this version",
+    )
     p.add_argument("--fix", action="store_true", help="re-push the shim to any drifted host")
     p.add_argument(
         "--force",

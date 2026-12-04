@@ -27,7 +27,17 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-__all__ = ["ADAPTERS", "Adapter", "ServerSpec", "detect_all"]
+__all__ = [
+    "ADAPTERS",
+    "Adapter",
+    "Registration",
+    "ServerSpec",
+    "detect_all",
+    "desktop_running",
+    "pinned_version",
+    "read_registration",
+    "server_processes",
+]
 
 SERVER_KEY = "safereach"
 
@@ -90,6 +100,11 @@ def _claude_desktop_path() -> Path:
         base = os.environ.get("APPDATA", str(_home() / "AppData/Roaming"))
         return Path(base) / "Claude/claude_desktop_config.json"
     return _xdg_config() / "Claude/claude_desktop_config.json"
+
+
+def _claude_code_path() -> Path:
+    """Where `claude mcp add --scope user` keeps user-scope servers."""
+    return _home() / ".claude.json"
 
 
 def _has(binary: str) -> bool:
@@ -351,3 +366,151 @@ def resolve_command(mode: str = "auto", version: str | None = None) -> ServerSpe
     if found:
         return ServerSpec(command=found)
     return ServerSpec(command=sys.executable, args=["-m", "safereach"])
+
+
+# --------------------------------------------------------------------------------------
+# Reading a registration back
+# --------------------------------------------------------------------------------------
+
+_PIN = re.compile(r"(?:^|[/\s=])safereach(?:@|==)([0-9][0-9A-Za-z.+-]*)")
+
+
+@dataclass(frozen=True)
+class Registration:
+    """What an agent's config says about safereach, as far as it can be read."""
+
+    state: str  # "registered" | "absent" | "unreadable" | "unknown"
+    version: str | None = None  # the pinned version, when the command carries one
+    command: str = ""
+    path: Path | None = None
+
+    @property
+    def pinned(self) -> bool:
+        return self.version is not None
+
+
+def pinned_version(entry: dict[str, Any]) -> str | None:
+    """``0.5.2`` from a registered ``uvx safereach@0.5.2`` (or ``safereach==0.5.2``)."""
+    words = [str(entry.get("command") or ""), *(str(a) for a in entry.get("args") or [])]
+    for word in words:
+        m = _PIN.search(word)
+        if m:
+            return m.group(1)
+    return None
+
+
+def _entry_from_file(adapter: Adapter, path: Path) -> dict[str, Any] | None:
+    text = path.read_text(encoding="utf-8")
+    if adapter.kind == "toml":
+        import tomllib
+
+        data: Any = tomllib.loads(text)
+    else:
+        data = json.loads(text or "{}")
+    servers = data.get(adapter.root_key) if isinstance(data, dict) else None
+    entry = servers.get(SERVER_KEY) if isinstance(servers, dict) else None
+    return entry if isinstance(entry, dict) else None
+
+
+def read_registration(adapter: Adapter) -> Registration:
+    """Read safereach's entry back from the agent's own config.
+
+    Claude Code is a command adapter, but its user-scope servers live in ~/.claude.json,
+    so it is read like a JSON one. VS Code keeps them in a profile this tool does not
+    parse; it reports ``unknown`` rather than a guess.
+    """
+    if adapter.name == "claude-code":
+        path: Path | None = _claude_code_path()
+        reader = Adapter(name=adapter.name, label=adapter.label, kind="json")
+    elif adapter.kind == "command":
+        return Registration("unknown")
+    else:
+        path = adapter.config_path()
+        reader = adapter
+    if path is None or not path.is_file():
+        return Registration("absent", path=path)
+    try:
+        entry = _entry_from_file(reader, path)
+    except Exception:  # noqa: BLE001 - any parse problem is reported, not raised
+        return Registration("unreadable", path=path)
+    if entry is None:
+        return Registration("absent", path=path)
+    command = " ".join([str(entry.get("command") or ""), *map(str, entry.get("args") or [])])
+    return Registration("registered", pinned_version(entry), command.strip(), path)
+
+
+def desktop_running() -> bool:
+    """Whether the Claude Desktop app is running (macOS only; False elsewhere).
+
+    A running Desktop keeps its config in memory and can write it back over an edit made
+    underneath it — the likely way a 0.5.0 pin came back after `install`.
+    """
+    if platform.system() != "Darwin":
+        return False
+    # By executable path, not `pgrep -x Claude`: on macOS that misses the app (seen on
+    # the machine this was written for), and the Claude Code helper is also "claude".
+    try:
+        proc = subprocess.run(
+            ["ps", "-axo", "comm="], capture_output=True, text=True, timeout=5, check=False
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return any(
+        line.strip().endswith("/Claude.app/Contents/MacOS/Claude")
+        for line in proc.stdout.splitlines()
+    )
+
+
+def _installed_version(script: str) -> str:
+    """The safereach version beside a ``.../bin/safereach`` script (uvx's cached env)."""
+    if not script.endswith("/safereach"):
+        return "?"
+    env = Path(script).parent.parent
+    found = sorted(env.glob("lib/python*/site-packages/safereach-*.dist-info"))
+    if not found:
+        return "?"
+    return found[-1].name[len("safereach-") : -len(".dist-info")]
+
+
+def _server_args_only(rest: list[str]) -> bool:
+    """True when ``rest`` holds nothing but ``--config X`` pairs: the stdio server."""
+    i = 0
+    while i < len(rest):
+        if rest[i] == "--config" and i + 1 < len(rest):
+            i += 2
+        elif rest[i].startswith("--config="):
+            i += 1
+        else:
+            return False
+    return True
+
+
+def server_processes() -> list[tuple[int, str, str]]:
+    """Running safereach MCP servers as ``(pid, version, command)``; version may be ``?``.
+
+    Recognised by their launch command: ``uvx safereach@X`` (the pinned form `install`
+    writes), a ``.../bin/safereach`` script, or ``python -m safereach`` — each followed by
+    nothing but ``--config``. A subcommand (``safereach@X doctor``) is not a server.
+    """
+    try:
+        proc = subprocess.run(
+            ["ps", "-axo", "pid=,command="], capture_output=True, text=True, timeout=10, check=False
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return []
+    me, parent = os.getpid(), os.getppid()
+    out: list[tuple[int, str, str]] = []
+    for line in proc.stdout.splitlines():
+        pid_s, _, command = line.strip().partition(" ")
+        if not pid_s.isdigit() or int(pid_s) in (me, parent) or "safereach" not in command:
+            continue
+        words = command.split()
+        for i, word in enumerate(words):
+            pin = _PIN.search(" " + word)
+            is_script = word == "safereach" or word.endswith("/safereach")
+            is_module = word == "safereach" and i > 0 and words[i - 1] == "-m"
+            if (pin or is_script or is_module) and _server_args_only(words[i + 1 :]):
+                version = pin.group(1) if pin else _installed_version(word)
+                out.append((int(pid_s), version, command))
+                break
+    return out
