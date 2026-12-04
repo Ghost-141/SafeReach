@@ -855,6 +855,9 @@ def _choose_log_sources(
         )
         return dict(existing)
     candidates, skipped = logsources.build_candidates(facts, existing)
+    hint = logsources.access_hint(alias, facts)
+    if hint:
+        say(f"{WARN} {hint}")
     if args.accept_detected:
         for c in candidates:
             c.selected = True
@@ -2652,6 +2655,9 @@ def _scan_sources(
         say(f"{BAD} {host.alias}: log scan failed: {(err or f'exit {code}')[-200:]}")
         return None
     candidates, skipped = logsources.build_candidates(facts, host.log_sources)
+    hint = logsources.access_hint(host.alias, facts)
+    if hint:
+        say(f"{WARN} {hint}")
     if args.accept_detected:
         for c in candidates:
             c.selected = True

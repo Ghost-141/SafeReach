@@ -265,6 +265,7 @@ def discover(params):
             break
         journal_empty[unit] = _journal_empty(unit)
 
+    access = _access()
     names = _run(["docker", "ps", "--format", "{{.Names}}"])
     containers = sorted(n.strip() for n in (names or "").splitlines() if n.strip())
 
@@ -280,9 +281,35 @@ def discover(params):
             "running_units": running_units,
             "journal_empty": journal_empty,
             "containers": containers,
+            "access": access,
         }
     )
     return 0
+
+
+SYSLOGS = ("/var/log/syslog", "/var/log/messages")
+DOCKER_SOCKET = "/var/run/docker.sock"
+
+
+def _access():
+    """What this account can reach that the agent will want: groups, Docker, syslog.
+
+    Reported so a plain-mode enrolment can say up front that the agent will not see
+    containers or syslog, instead of the agent finding out one refusal at a time.
+    """
+    try:
+        groups = sorted({grp.getgrgid(g).gr_name for g in os.getgroups()})
+    except (KeyError, OSError):
+        groups = []
+    docker = None
+    if os.path.exists(DOCKER_SOCKET):
+        docker = os.access(DOCKER_SOCKET, os.R_OK | os.W_OK)
+    syslog = None
+    for path in SYSLOGS:
+        if os.path.exists(path):
+            syslog = os.access(path, os.R_OK)
+            break
+    return {"groups": groups, "docker_socket": docker, "syslog": syslog}
 
 
 # --------------------------------------------------------------------------------------
