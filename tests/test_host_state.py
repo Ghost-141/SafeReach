@@ -136,7 +136,9 @@ def test_digest_key_never_appears_on_a_command_line(monkeypatch: pytest.MonkeyPa
     key = "deadbeef" * 8
     cli._discover_env_digests("host", key)
     assert key not in " ".join(seen["cmd"])  # type: ignore[arg-type]
-    assert f'KEY="{key}"' in seen["input"]  # type: ignore[operator]
+    sent = seen["input"]
+    sent = sent.decode() if isinstance(sent, bytes) else sent
+    assert f'KEY="{key}"' in sent  # type: ignore[operator]
 
 
 def test_docker_proxy_is_pinned_by_digest_and_prefers_a_unix_socket() -> None:

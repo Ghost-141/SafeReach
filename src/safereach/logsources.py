@@ -351,6 +351,41 @@ _HELP = (
 )
 
 
+#: First words that mark a line as a shell command rather than an answer.
+_COMMANDS = frozenset(
+    [
+        "awk",
+        "cat",
+        "cd",
+        "docker",
+        "echo",
+        "find",
+        "grep",
+        "head",
+        "journalctl",
+        "less",
+        "ls",
+        "safereach",
+        "sed",
+        "ssh",
+        "sudo",
+        "systemctl",
+        "tail",
+        "uvx",
+        "zgrep",
+    ]
+)
+
+
+def _looks_like_command(line: str) -> bool:
+    words = line.split()
+    if not words:
+        return False
+    if words[0] in _COMMANDS or words[0].startswith(("./", "/")) and len(words) > 1:
+        return True
+    return "/" in line and any(w.startswith("-") and len(w) > 1 for w in words)
+
+
 def choose(
     alias: str,
     candidates: list[Candidate],
@@ -390,17 +425,54 @@ def choose(
                 continue
             candidates.append(Candidate(name, spec, "added by hand", True))
             continue
-        for token in answer.replace(",", " ").split():
-            if token.isdigit() and 1 <= int(token) <= len(candidates):
-                c = candidates[int(token) - 1]
-                c.selected = not c.selected
-            else:
-                show(f"  ignored {token!r}")
+        # The whole line is understood before any of it is acted on: a pasted shell
+        # command once toggled item 3 (from `-maxdepth 3`) and ignored the rest.
+        tokens = answer.replace(",", " ").split()
+        bad = [t for t in tokens if not (t.isdigit() and 1 <= int(t) <= len(candidates))]
+        if bad:
+            show(f"  not understood: {' '.join(repr(t) for t in bad[:6])} — nothing changed")
+            if _looks_like_command(answer):
+                show("  this prompt takes item numbers; run commands in a separate shell")
+            continue
+        for token in tokens:
+            c = candidates[int(token) - 1]
+            c.selected = not c.selected
 
 
 # --------------------------------------------------------------------------------------
 # Arguments, YAML, transport
 # --------------------------------------------------------------------------------------
+
+
+def access_gaps(facts: dict[str, Any]) -> list[str]:
+    """What the scanning account cannot read that an agent will want: Docker, syslog.
+
+    Empty when the scan ran as root (a hardened scan) or the host has neither.
+    """
+    if facts.get("root"):
+        return []
+    access = facts.get("access") or {}
+    gaps = []
+    if access.get("docker_socket") is False:
+        gaps.append("Docker")
+    if access.get("syslog") is False:
+        gaps.append("syslog")
+    return gaps
+
+
+def access_hint(alias: str, facts: dict[str, Any]) -> str | None:
+    """One line on access gaps and the fix, or None. Never suggests the docker group:
+    it is root-equivalent; the hardened enrolment's read-only proxy is the safe route."""
+    gaps = access_gaps(facts)
+    if not gaps:
+        return None
+    what = " or ".join(gaps)
+    groups = ", ".join((facts.get("access") or {}).get("groups") or []) or "none"
+    both = "both" if len(gaps) > 1 else "it"
+    return (
+        f"{facts.get('user') or 'this account'} can't read {what} on {alias} (groups: {groups}) — "
+        f"`safereach enroll {alias} --hardened` gives read-only access to {both}"
+    )
 
 
 def parse_source_arg(text: str) -> tuple[str, dict[str, str]]:
@@ -439,18 +511,25 @@ def run_hostlogs(
     The program goes on stdin and its parameters as one base64 argument, so nothing the
     host sees is shell-interpreted beyond a fixed command line.
     """
+    from . import sudo as sudo_mod
+
     source = Path(__file__).with_name("hostlogs.py").read_text(encoding="utf-8")
     blob = base64.b64encode(json.dumps(params).encode("utf-8")).decode("ascii")
-    remote = f"{'sudo -n ' if sudo else ''}python3 -I - {mode} {blob}"
+    inner = f"python3 -I - {mode} {blob}"
     try:
-        proc = subprocess.run(
-            [*ssh_argv, remote],
-            input=source,
-            capture_output=True,
-            text=True,
-            timeout=timeout,
-            check=False,
-        )
+        if sudo:
+            # With a sudo password held for this host, it goes on stdin ahead of the
+            # program (see safereach.sudo); without one this is `sudo -n`, as before.
+            proc = sudo_mod.run(ssh_argv, inner, source, timeout=timeout)
+        else:
+            proc = subprocess.run(
+                [*ssh_argv, inner],
+                input=source,
+                capture_output=True,
+                text=True,
+                timeout=timeout,
+                check=False,
+            )
     except subprocess.TimeoutExpired:
         return 124, None, f"timed out after {timeout}s"
     parsed: dict[str, Any] | None = None

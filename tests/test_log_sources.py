@@ -293,7 +293,7 @@ def test_choose_toggles_adds_and_refuses(facts: dict) -> None:
     }
     assert any("cannot add" in s and "too broad" in s for s in shown)
     assert any("'worker' is already on the list" in s for s in shown)
-    assert any("ignored '7x'" in s for s in shown)
+    assert any("not understood: '7x'" in s for s in shown)
 
 
 def test_choose_n_clears_every_tick(facts: dict) -> None:
@@ -726,3 +726,83 @@ def test_logs_hosts_yaml_untouched_when_the_host_refuses(
 def test_logs_list_needs_no_network(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     assert _logs_cli(tmp_path, "web-1") == 0
     assert "old" in capsys.readouterr().err
+
+
+# --------------------------------------------------------------------------------------
+# 0.5.3 item 10: a line is understood whole, or changes nothing
+# --------------------------------------------------------------------------------------
+
+
+def _run_prompt(facts: dict, lines: list[str]) -> tuple[list, list[str]]:
+    candidates, skipped = logsources.build_candidates(facts)
+    before = [c.selected for c in candidates]
+    answers = iter([*lines, ""])
+    shown: list[str] = []
+    logsources.choose("web-1", candidates, skipped, ask=lambda _q: next(answers), show=shown.append)
+    return [c.selected != b for c, b in zip(candidates, before, strict=True)], shown
+
+
+def test_a_pasted_command_changes_nothing(facts: dict) -> None:
+    changed, shown = _run_prompt(facts, ["find /x -maxdepth 3"])
+    assert not any(changed), "part of a shell command was acted on"
+    assert any("nothing changed" in s for s in shown)
+    assert any("run commands in a separate shell" in s for s in shown)
+
+
+def test_numbers_still_toggle_together(facts: dict) -> None:
+    changed, shown = _run_prompt(facts, ["1 2"])
+    assert changed[:2] == [True, True] and not any(changed[2:])
+    assert not any("not understood" in s for s in shown)
+
+
+def test_one_bad_number_spoils_the_line(facts: dict) -> None:
+    changed, shown = _run_prompt(facts, ["1 99"])
+    assert not any(changed)
+    assert any("'99'" in s for s in shown)
+    assert not any("separate shell" in s for s in shown)
+
+
+# --------------------------------------------------------------------------------------
+# 0.5.3 item 9: the scan says what the account cannot read
+# --------------------------------------------------------------------------------------
+
+
+def test_access_hint_for_a_plain_account() -> None:
+    facts = {
+        "user": "imtiaz",
+        "root": False,
+        "access": {"groups": ["imtiaz", "sudo"], "docker_socket": False, "syslog": False},
+    }
+    hint = logsources.access_hint("dgx", facts)
+    assert hint and "Docker or syslog" in hint and "enroll dgx --hardened" in hint
+    assert "imtiaz, sudo" in hint
+    assert "usermod" not in hint and "docker group" not in hint
+
+
+def test_no_access_hint_when_readable_or_root() -> None:
+    ok = {"root": False, "access": {"docker_socket": True, "syslog": True}}
+    assert logsources.access_hint("h", ok) is None
+    assert logsources.access_hint("h", {"root": True, "access": {"syslog": False}}) is None
+    assert logsources.access_hint("h", {"access": {"docker_socket": None, "syslog": None}}) is None
+
+
+def test_hostlogs_discover_reports_access(tmp_path) -> None:
+    import base64
+    import json
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    from safereach import hostlogs
+
+    blob = base64.b64encode(json.dumps({"dirs": [], "units": []}).encode()).decode()
+    proc = subprocess.run(
+        [sys.executable, "-I", str(Path(hostlogs.__file__)), "discover", blob],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    facts = json.loads(proc.stdout.strip().splitlines()[-1])
+    assert set(facts["access"]) == {"groups", "docker_socket", "syslog"}
+    assert isinstance(facts["access"]["groups"], list)

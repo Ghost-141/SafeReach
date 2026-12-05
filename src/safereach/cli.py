@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import base64
 import json
 import os
 import re
@@ -28,7 +29,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-from . import __version__, logsources, naming, shimbuild
+from . import __version__, fingerprints, hostsfile, logsources, naming, shimbuild, sudo
 from .audit import AuditLog
 from .config import (
     DEFAULT_CONFIG_PATH,
@@ -42,7 +43,14 @@ from .console import console, status_mark, status_table
 from .discovery import scp_command, ssh_command
 from .install import adapters as ad
 from .ssh import SHELL_ANSWERED, SSHError, SSHPool, unrestricted_key_message
-from .validator import BUILTIN_DENY_PATHS, Rejected, check_log_dir, render, validate
+from .validator import (
+    BUILTIN_DENY_PATHS,
+    Rejected,
+    check_log_dir,
+    check_log_source,
+    render,
+    validate,
+)
 from .versioning import fingerprint
 
 OK = "ok"
@@ -86,6 +94,14 @@ def cmd_init(args: argparse.Namespace) -> int:
 
 
 def cmd_install(args: argparse.Namespace) -> int:
+    _read_stdin_password(args)
+    try:
+        return _cmd_install(args)
+    finally:
+        sudo.forget_all()
+
+
+def _cmd_install(args: argparse.Namespace) -> int:
     detected = ad.detect_all()
 
     if args.list:
@@ -128,7 +144,14 @@ def cmd_install(args: argparse.Namespace) -> int:
     say(f"   server command: {spec.command} {' '.join(spec.args)}".rstrip())
 
     failures = 0
+    restart: list[str] = []
+    wanted = ad.pinned_version(spec.as_dict())
     for adapter in targets:
+        if adapter.name == "claude-desktop" and not args.remove and ad.desktop_running():
+            say(
+                f"{WARN} Claude Desktop is running: quit it (⌘Q) first, or it may write its "
+                "old settings back over this change."
+            )
         try:
             result = ad.apply(adapter, spec, remove=args.remove)
         except Exception as exc:  # noqa: BLE001 - report and continue to other agents
@@ -136,13 +159,128 @@ def cmd_install(args: argparse.Namespace) -> int:
             failures += 1
             continue
         mark = BAD if result.startswith(("failed", "timed out")) else OK
+        if mark == OK and not args.remove:
+            # Read it back: a write returning is not the agent's config saying so.
+            reg = ad.read_registration(adapter)
+            if reg.state == "absent":
+                mark, result = BAD, f"{result}, but its config has no safereach entry afterwards"
+            elif reg.state == "registered" and wanted and reg.version != wanted:
+                mark, result = BAD, f"{result}, but its config says {reg.version or 'unpinned'}"
+            elif reg.state == "registered":
+                result += f" (reads back as {reg.version or 'unpinned'})"
         if mark == BAD:
             failures += 1
+        elif result.startswith(("added", "updated", "registered", "removed")):
+            restart.append(adapter.label)
         say(f"{mark} {adapter.label}: {result}")
 
-    if not args.remove and failures == 0:
-        say("\nRestart your agent to pick up the new server.")
+    if restart:
+        say(f"\nRestart {', '.join(restart)} to pick up the change.")
+    if not args.remove and not args.no_host_check:
+        failures += _check_hosts_after_install(args)
+    if not args.remove:
+        older = sorted(
+            {v for _pid, v, _cmd in ad.server_processes() if v not in ("?", __version__)}
+        )
+        if older:
+            say(
+                f"{WARN} safereach servers from {', '.join(older)} are still running: restart "
+                "the agents that started them (`safereach doctor --processes` lists them)."
+            )
     return 1 if failures else 0
+
+
+async def _shim_states(settings: Settings, expected: str) -> list[tuple[str, str, str]]:
+    """``(alias, state, detail)`` per host: current, older, unknown, none or unreachable."""
+    pool = SSHPool(settings.defaults)
+
+    async def one(host: HostConfig) -> tuple[str, str, str]:
+        try:
+            version, _code = await pool.shim_probe(host)
+        except SSHError as exc:
+            return host.alias, "unreachable", str(exc).splitlines()[0][:120]
+        if version is None:
+            return host.alias, "none", ""
+        return host.alias, fingerprints.classify(version, expected), version
+
+    try:
+        return list(await asyncio.gather(*(one(h) for h in settings.hosts.values())))
+    finally:
+        await pool.close()
+
+
+def _check_hosts_after_install(args: argparse.Namespace) -> int:
+    """After repointing the agents, bring every host that is behind onto this shim.
+
+    `install` used to change nothing on a host, so after a release that changed the
+    shim every host kept the old one and the agent refused them all — which looked like
+    "the update did not reach the servers". Now one command does both: hosts on a known
+    OLDER shim are updated exactly as `doctor --fix` would (asking for a sudo password
+    where needed, proved with the enrolled key). A host on a newer shim is never touched.
+    `--no-host-update` only reports; `--no-host-check` skips all of it.
+
+    Returns the number of hosts that needed an update and did not get one.
+    """
+    try:
+        settings = load_settings(args.config)
+    except (FileNotFoundError, ValueError):
+        return 0
+    if not settings.hosts:
+        return 0
+    expected = fingerprint(load_command_spec())
+    say(f"\nChecking {len(settings.hosts)} host(s) against this version's shim {expected}…")
+    try:
+        states = asyncio.run(_shim_states(settings, expected))
+    except Exception as exc:  # noqa: BLE001 - a check, never a reason to fail install
+        say(f"{WARN} could not check the hosts: {exc}")
+        return 0
+    by: dict[str, list[str]] = {}
+    for alias, state, detail in states:
+        label = alias
+        if state == "older":
+            label = f"{alias} ({fingerprints.describe(detail)})"
+        elif state == "unreachable":
+            label = f"{alias}: {detail}"
+        by.setdefault(state, []).append(label)
+
+    failed = 0
+    older = [alias for alias, state, _ in states if state == "older"]
+    if older and args.no_host_update:
+        say(
+            f"{WARN} {len(older)} host(s) still run an older shim, and this version "
+            f"refuses them until they are updated: {', '.join(by['older'])}"
+        )
+        say("   Update them now:  safereach doctor --fix")
+    elif older:
+        say(f"   updating {len(older)} host(s) on an older shim: {', '.join(by['older'])}")
+        try:
+            shim_path, built = _build_shim()
+        except RuntimeError as exc:
+            say(f"{BAD} could not build the shim: {exc}")
+            return len(older)
+        for alias in older:
+            ok, detail = _update_shim(settings.hosts[alias], settings, args, shim_path, built)
+            say(f"{OK if ok else BAD} {alias}: {detail}")
+            if ok:
+                by.setdefault("current", []).append(alias)
+            else:
+                failed += 1
+        if failed:
+            say("   Retry the ones that failed with:  safereach doctor --fix")
+    if by.get("unknown"):
+        say(
+            f"{WARN} newer shim than this version on: {', '.join(by['unknown'])} — left "
+            "alone; install a newer safereach instead"
+        )
+    if by.get("none"):
+        say(f"{WARN} no shim answered on: {', '.join(by['none'])} — run `safereach doctor`")
+    if by.get("unreachable"):
+        say(f"   could not check: {'; '.join(by['unreachable'])}")
+    if by.get("current") and len(by["current"]) == len(states):
+        say(f"{OK} every host runs shim {expected}")
+    elif by.get("current"):
+        say(f"{OK} up to date: {', '.join(by['current'])}")
+    return failed
 
 
 # --------------------------------------------------------------------------------------
@@ -165,8 +303,8 @@ DISCOVER_HEADER = """\
 #
 #   To harden a host — dedicated unprivileged account, plus a remote validator behind an
 #   SSH forced command that the agent cannot reach or bypass:
-#       safereach provision <alias> --admin-user <you>
-#   then delete that host's `require_shim: false` line below.
+#       safereach enroll <alias> --hardened
+#   which replaces that host's entry below with the hardened connection.
 """
 
 
@@ -399,12 +537,10 @@ def _discover_env_digests(alias: str, key: str) -> list[str]:
     """
     # The key travels INSIDE the script on stdin, never as an argument: sudo logs its
     # command line to the journal, which the diag account can read with journalctl.
-    proc = subprocess.run(
-        [*ssh_command(), "-o", "BatchMode=yes", alias, "sudo -n bash -s"],
-        input=ENV_VALUE_SCRIPT.format(roots=" ".join(ENV_SCAN_ROOTS), key=key),
-        capture_output=True,
-        text=True,
-        check=False,
+    proc = sudo.run(
+        [*ssh_command(), "-o", "BatchMode=yes", alias],
+        "bash -s",
+        ENV_VALUE_SCRIPT.format(roots=" ".join(ENV_SCAN_ROOTS), key=key),
     )
     if proc.returncode != 0:
         return []
@@ -419,12 +555,10 @@ def _discover_env_keys(alias: str) -> list[str]:
     `SALT=`, `NEXTAUTH_SECRET=` or `SMTP_USER=` wherever they surface, including in logs
     and `systemctl show` output that the generic "looks like a password" patterns miss.
     """
-    proc = subprocess.run(
-        [*ssh_command(), "-o", "BatchMode=yes", alias, "sudo -n bash -s"],
-        input=ENV_KEY_SCRIPT.format(roots=" ".join(ENV_SCAN_ROOTS)),
-        capture_output=True,
-        text=True,
-        check=False,
+    proc = sudo.run(
+        [*ssh_command(), "-o", "BatchMode=yes", alias],
+        "bash -s",
+        ENV_KEY_SCRIPT.format(roots=" ".join(ENV_SCAN_ROOTS)),
     )
     if proc.returncode != 0:
         return []
@@ -614,6 +748,67 @@ if [ "$MODE" = "unix" ]; then echo "DOCKER_HOST=unix://$SOCK"; else echo "DOCKER
 """
 
 
+#: Runs as the ADMIN account after a hardened enrolment, no sudo. Takes out the
+#: plain-mode access a host may still have from an earlier `enroll` without --hardened:
+#: our forced-command key line in this account's authorized_keys, and the user-local shim
+#: and policy. Left in place, that shim finds the new root-owned /etc/safereach policy
+#: first, cannot read it, and refuses every command for any agent still connecting as
+#: this account. Every other authorized_keys line is left byte for byte. Reports counts.
+PLAIN_CLEANUP_SCRIPT = r"""set -eu
+KEYS=0
+AK="$HOME/.ssh/authorized_keys"
+if [ -f "$AK" ]; then
+    cp "$AK" "$HOME/.ssh/.ak.new"
+{strip}
+    before=$(wc -l < "$AK"); after=$(wc -l < "$HOME/.ssh/.ak.new")
+    if [ "$before" -ne "$after" ]; then
+        chmod 600 "$HOME/.ssh/.ak.new"
+        mv "$HOME/.ssh/.ak.new" "$AK"
+        KEYS=$((before - after))
+    else
+        rm -f "$HOME/.ssh/.ak.new"
+    fi
+fi
+SHIM=absent
+if [ -e "$HOME/.local/bin/safereach-shim" ]; then rm -f "$HOME/.local/bin/safereach-shim"; SHIM=removed; fi
+POLICY=absent
+if [ -d "$HOME/.config/safereach-shim" ]; then rm -rf "$HOME/.config/safereach-shim"; POLICY=removed; fi
+echo "PLAIN_KEYS=$KEYS"
+echo "PLAIN_SHIM=$SHIM"
+echo "PLAIN_POLICY=$POLICY"
+"""
+
+
+def _remove_plain_access(alias: str, admin_argv: list[str]) -> bool:
+    """Take out plain-mode access from the admin account; say what was there. Never fatal."""
+    script = PLAIN_CLEANUP_SCRIPT.format(strip=_strip_markers_sh('"$HOME/.ssh/.ak.new"'))
+    run = subprocess.run(
+        [*admin_argv, "bash -s"], input=script, capture_output=True, text=True, check=False
+    )
+    info = dict(line.split("=", 1) for line in run.stdout.splitlines() if "=" in line)
+    if run.returncode != 0 or "PLAIN_KEYS" not in info:
+        say(
+            f"{WARN} {alias}: could not check for old plain-mode access "
+            f"({(run.stderr or run.stdout).strip()[-160:]}); if this host was enrolled "
+            f"without --hardened before, run `safereach unenroll {alias} --plain-only --yes`"
+        )
+        return False
+    removed = []
+    if info.get("PLAIN_KEYS", "0") != "0":
+        removed.append(f"{info['PLAIN_KEYS']} key line(s)")
+    if info.get("PLAIN_SHIM") == "removed":
+        removed.append("~/.local/bin/safereach-shim")
+    if info.get("PLAIN_POLICY") == "removed":
+        removed.append("~/.config/safereach-shim/")
+    if removed:
+        say(
+            f"{OK} {alias}: removed the old plain-mode access from your account "
+            f"({', '.join(removed)}); the diag account is now the only way in. "
+            "Restart agents that still connect the old way."
+        )
+    return True
+
+
 ENROLL_SCRIPT = r"""set -eu
 mkdir -p "$HOME/.local/bin" "$HOME/.config/safereach-shim" "$HOME/.ssh"
 chmod 700 "$HOME/.ssh"
@@ -639,6 +834,14 @@ chmod 600 "$HOME/.ssh/authorized_keys"
 echo "HOME=$HOME"
 echo "SHIM=$("$HOME/.local/bin/safereach-shim" --version)"
 """
+
+
+def _config_path(args: argparse.Namespace) -> Path:
+    """The hosts.yaml a command writes: --config, then $SAFEREACH_CONFIG, then the default."""
+    if getattr(args, "config", None):
+        return Path(args.config).expanduser()
+    env = os.environ.get("SAFEREACH_CONFIG")
+    return Path(env).expanduser() if env else DEFAULT_CONFIG_PATH
 
 
 def _yaml_key(name: str) -> str:
@@ -756,6 +959,9 @@ def _choose_log_sources(
         )
         return dict(existing)
     candidates, skipped = logsources.build_candidates(facts, existing)
+    hint = logsources.access_hint(alias, facts)
+    if hint:
+        say(f"{WARN} {hint}")
     if args.accept_detected:
         for c in candidates:
             c.selected = True
@@ -808,6 +1014,35 @@ def _apply_log_policy(
     return True
 
 
+def _host_policy_sources(
+    alias: str, ssh_argv: list[str]
+) -> tuple[dict[str, dict[str, str]], list[str]] | None:
+    """``(log_sources, log_path_prefixes)`` from the host's own policy, or None.
+
+    Tries as the connecting account (a plain host's policy is its own file), then under
+    sudo for a hardened host's root-owned one. Never fatal: a host that cannot answer
+    simply contributes nothing, and enrolment goes on with what hosts.yaml says.
+    """
+    code, res, _ = logsources.run_hostlogs(ssh_argv, "policy", {}, sudo=False)
+    if code == 3:
+        code, res, _ = logsources.run_hostlogs(ssh_argv, "policy", {}, sudo=True)
+    if code != 0 or not res or not res.get("ok"):
+        return None
+    sources: dict[str, dict[str, str]] = {}
+    for name, raw in (res.get("log_sources") or {}).items():
+        try:
+            sources[name] = check_log_source(name, raw)
+        except (Rejected, TypeError, KeyError):
+            continue
+    paths: list[str] = []
+    for p in res.get("log_path_prefixes") or []:
+        try:
+            paths.append(check_log_dir(p))
+        except (Rejected, TypeError):
+            continue
+    return sources, paths
+
+
 def _grant_log_access(alias: str, ssh_argv: list[str], conf: dict[str, Any], group: str) -> None:
     if any(s.get("kind") == "file" for s in (conf.get("log_sources") or {}).values()):
         _apply_log_policy(
@@ -840,6 +1075,29 @@ def _enroll_log_paths(
     return out
 
 
+#: Asked before a plain enrolment: the account's HOME, and whether a root policy exists.
+HOME_PROBE = 'echo "$HOME"; if [ -e /etc/safereach/config.json ]; then echo ROOT_POLICY; fi'
+ROOT_POLICY_MARK = "ROOT_POLICY"
+
+
+def root_policy_shadow_message(alias: str) -> str:
+    """Why a plain enrolment cannot work on a host that has /etc/safereach/config.json.
+
+    The shim reads /etc/safereach/config.json FIRST and only falls back to the account's
+    own ~/.config/safereach-shim/config.json when it is absent. A leftover root policy
+    (an earlier --hardened enrolment or `provision`) therefore silently replaces the one
+    a plain enrolment writes: every log source is "not a log source on this host", or,
+    when it is root:diag 0640, every command fails "cannot read ... Permission denied".
+    """
+    return (
+        f"{BAD} {alias}: /etc/safereach/config.json exists on this host, and the shim reads it "
+        "before the policy a plain enrolment writes, so this host's log sources and allowlist "
+        "would be ignored. Either enrol it hardened, which uses that file: "
+        f"`safereach enroll {alias} --hardened`; or, if nothing on this host uses hardened "
+        f"mode any more, remove the leftover first: `ssh {alias} sudo rm /etc/safereach/config.json`"
+    )
+
+
 def _enroll_one(
     alias: str,
     shim: Path,
@@ -864,7 +1122,7 @@ def _enroll_one(
     # $HOME is not expanded inside command=, so the absolute path has to be resolved on
     # the host before the entry is written. One extra round trip, no guessing.
     probe = subprocess.run(
-        [*ssh_command(), "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", alias, "echo $HOME"],
+        [*ssh_command(), "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", alias, HOME_PROBE],
         capture_output=True,
         text=True,
         check=False,
@@ -872,7 +1130,11 @@ def _enroll_one(
     if probe.returncode != 0:
         say(f"{BAD} {alias}: cannot connect ({(probe.stderr or '').strip().splitlines()[-1:]})")
         return None
-    remote_home = probe.stdout.strip()
+    probe_lines = probe.stdout.strip().splitlines()
+    if ROOT_POLICY_MARK in probe_lines:
+        say(root_policy_shadow_message(alias))
+        return None
+    remote_home = (probe_lines or [""])[0].strip()
     if not remote_home.startswith("/"):
         say(f"{BAD} {alias}: could not determine remote HOME")
         return None
@@ -1081,10 +1343,11 @@ def _enroll_hardened(
             "        The command allowlist remains the control; the proxy no longer is."
         )
     proxy_docker_host: str | None = None
-    proxy = subprocess.run(
-        # No -n here: the script itself is delivered on stdin.
-        [*ssh_command(), "-o", "BatchMode=yes", alias, "sudo -n bash -s"],
-        input=DOCKER_PROXY_SCRIPT.format(
+    proxy = sudo.run(
+        # The script is delivered on stdin (after the sudo password, when one is held).
+        [*ssh_command(), "-o", "BatchMode=yes", alias],
+        "bash -s",
+        DOCKER_PROXY_SCRIPT.format(
             proxy_port=proxy_port,
             post=1 if allow_exec else 0,
             exec_flag=1 if allow_exec else 0,
@@ -1092,9 +1355,6 @@ def _enroll_hardened(
             image=DOCKER_PROXY_IMAGE,
             socket=DOCKER_PROXY_SOCKET,
         ),
-        capture_output=True,
-        text=True,
-        check=False,
     )
     proxy_info = dict(line.split("=", 1) for line in proxy.stdout.splitlines() if "=" in line)
     if proxy_info.get("PROXY_STATUS") == "running":
@@ -1177,14 +1437,7 @@ def _enroll_hardened(
             sshd_match=SSHD_MATCH_SNIPPET,
             upload_dir=upload_dir,
         )
-        run = subprocess.run(
-            # No -n here: the script itself is delivered on stdin.
-            [*ssh_command(), "-o", "BatchMode=yes", alias, "sudo -n bash -s"],
-            input=script,
-            capture_output=True,
-            text=True,
-            check=False,
-        )
+        run = sudo.run([*ssh_command(), "-o", "BatchMode=yes", alias], "bash -s", script)
         if run.returncode != 0:
             say(f"{BAD} {alias}: hardened setup failed: {(run.stderr or run.stdout).strip()[:300]}")
             return None
@@ -1236,6 +1489,8 @@ def _enroll_hardened(
         f"audit {info.get('AUDIT', '?')}, shim {info.get('SHIM')}"
     )
     _grant_log_access(alias, [*ssh_command(), "-o", "BatchMode=yes", alias], conf, diag_user)
+    if resolved.user and resolved.user != diag_user:
+        _remove_plain_access(alias, [*ssh_command(), "-o", "BatchMode=yes", alias])
     return {
         "alias": alias,
         "hostname": resolved.hostname,
@@ -1247,18 +1502,23 @@ def _enroll_hardened(
     }
 
 
-def _resolve_enroll_names(aliases: list[str], args: argparse.Namespace) -> dict[str, str]:
+def _resolve_enroll_names(
+    aliases: list[str], args: argparse.Namespace, existing: dict[str, str] | None = None
+) -> dict[str, str]:
     """Decide what each host will be called, before any of them are touched.
 
     Order of authority: an explicit --name, then a --names file, then a prompt, then the
-    suggestion. Prompting is TTY-gated so scripted and CI enrolment never blocks — the
-    regression that would make this feature actively harmful.
+    suggestion. A host already in hosts.yaml suggests the name it has there, so a
+    re-enrolment keeps it. Prompting is TTY-gated so scripted and CI enrolment never
+    blocks — the regression that would make this feature actively harmful.
     """
     from . import discovery
 
+    existing = existing or {}
     resolved = {a: discovery.resolve_alias(a) for a in aliases}
     suggestions = {
-        a: naming.suggest_alias(a if not naming.is_bare_address(a) else None, r.hostname)
+        a: existing.get(a)
+        or naming.suggest_alias(a if not naming.is_bare_address(a) else None, r.hostname)
         for a, r in resolved.items()
     }
 
@@ -1298,11 +1558,78 @@ def _resolve_enroll_names(aliases: list[str], args: argparse.Namespace) -> dict[
     return out
 
 
+def _ensure_sudo(alias: str, args: argparse.Namespace, stdin_password: list[str]) -> bool:
+    """Make sure the hardened steps can run as root on ``alias``; ask for a password if not.
+
+    Passwordless sudo needs nothing. Otherwise the password comes from
+    --sudo-password-stdin (one line, read once for the whole run) or a local `getpass`
+    prompt, is checked with `sudo -S true`, and is held only for this run.
+    """
+    return _ensure_sudo_on(
+        alias, [*ssh_command(), "-o", "BatchMode=yes", alias], args, stdin_password
+    )
+
+
+def _ensure_sudo_on(
+    alias: str,
+    ssh_argv: list[str],
+    args: argparse.Namespace,
+    stdin_password: list[str],
+    *,
+    known_needed: bool = False,
+) -> bool:
+    """`_ensure_sudo` for any admin route; ``known_needed`` skips the passwordless probe."""
+    import getpass
+
+    if sudo.has_password(ssh_argv):
+        return True
+    if not known_needed and sudo.passwordless(ssh_argv):
+        return True
+    if getattr(args, "sudo_password_stdin", False):
+        password = stdin_password[0] if stdin_password else ""
+    elif getattr(args, "no_prompt", False) or not sys.stdin.isatty():
+        say(
+            f"{BAD} {alias}: sudo needs a password there and this run cannot ask "
+            "(--no-prompt or no terminal). Run it in a terminal, or pass "
+            "--sudo-password-stdin and the password on stdin."
+        )
+        return False
+    else:
+        try:
+            password = getpass.getpass(f"[sudo] password for your account on {alias}: ")
+        except (EOFError, KeyboardInterrupt):
+            say("")
+            return False
+    if not password or not sudo.verify(ssh_argv, password):
+        say(f"{BAD} {alias}: sudo did not accept that password")
+        return False
+    sudo.set_password(ssh_argv, password)
+    return True
+
+
 def cmd_enroll(args: argparse.Namespace) -> int:
+    try:
+        return _cmd_enroll(args)
+    finally:
+        sudo.forget_all()
+
+
+def _cmd_enroll(args: argparse.Namespace) -> int:
     from . import discovery
 
+    # Read first, before any ssh runs: an ssh client forwards the stdin it inherits.
+    stdin_password: list[str] = []
+    if getattr(args, "sudo_password_stdin", False):
+        stdin_password.append(sys.stdin.readline().rstrip("\r\n"))
+
+    # The file this run writes is merged into, not replaced, so what it already records
+    # about a host (log sources, log paths, its name) is read from that same file.
+    dest = Path(args.out).expanduser() if args.out else _config_path(args)
+    old_text = dest.read_text(encoding="utf-8") if dest.is_file() else None
     try:
-        settings: Settings | None = load_settings(args.config)
+        settings: Settings | None = load_settings(
+            str(dest) if old_text is not None else args.config
+        )
     except (FileNotFoundError, ValueError):
         settings = None
 
@@ -1342,21 +1669,80 @@ def cmd_enroll(args: argparse.Namespace) -> int:
         say(f"{BAD} --log-source: {rej.reason}")
         return 2
 
-    chosen_names = _resolve_enroll_names(aliases, args)
+    dest_hosts = hostsfile.entries(old_text)
+    replaces = {a: hostsfile.match_key(dest_hosts, a) for a in aliases}
+    if not args.replace:
+        # Re-enrolling a hardened host in plain mode would quietly move the agent back
+        # onto the operator's own account. Refuse before anything on the host changes.
+        downgrade = [
+            a
+            for a, key in replaces.items()
+            if key and not args.hardened and _entry_is_hardened(dest_hosts[key])
+        ]
+        if downgrade:
+            for a in downgrade:
+                say(
+                    f"{BAD} {a}: hosts.yaml has it as hardened ({replaces[a]!r} connects as "
+                    f"{dest_hosts[replaces[a]].get('user')!r}); enrolling without --hardened "
+                    "would switch the agent to your own account."
+                )
+            say("   Add --hardened to re-enrol it hardened, or --replace if you mean it.")
+            return 2
+
+    chosen_names = _resolve_enroll_names(
+        aliases, args, existing={a: k for a, k in replaces.items() if k}
+    )
+    taken = {k for k in dest_hosts if k not in set(replaces.values())}
+    clash = [a for a in aliases if chosen_names[a] in taken and not args.replace]
+    if args.name and clash:
+        # An explicit --name for an entry that points at the same machine is a
+        # re-enrolment through another alias (another admin account, say): replace it.
+        a, key = clash[0], chosen_names[clash[0]]
+        if dest_hosts[key].get("hostname") and (
+            dest_hosts[key].get("hostname") == discovery.resolve_alias(a).hostname
+        ):
+            say(f"   {a}: replacing the existing entry {key!r} (same machine)")
+            replaces[a] = key
+            clash = []
+    if clash:
+        for a in clash:
+            say(
+                f"{BAD} {a}: the name {chosen_names[a]!r} already belongs to another host in {dest}"
+            )
+        say("   Pick another with --name, or rename the existing entry first.")
+        return 2
+    config_aliases = set(discovery.candidate_aliases())
+
+    if args.hardened and not all(_ensure_sudo(a, args, stdin_password) for a in aliases):
+        return 1
 
     # Where this host's logs are, decided before anything is installed: the scan uses
     # the same SSH access enrolment does, and the answer goes into the policy written
     # below. A hardened scan runs under sudo so it sees every service's open files.
     log_sources: dict[str, dict[str, dict[str, str]]] = {}
     for alias in aliases:
+        ssh_argv = [*ssh_command(), "-o", "BatchMode=yes", alias]
         prior = _existing_host(settings, alias)
         existing = {**(prior.log_sources if prior else {}), **cli_sources}
+        # What the host enforces today counts too: hosts.yaml can lag behind it (an
+        # earlier run that rewrote the file, or a different copy of it), and a source
+        # dropped here is dropped from the host's policy below.
+        on_host = _host_policy_sources(alias, ssh_argv)
+        if on_host is not None:
+            host_sources, host_paths = on_host
+            only = {k: v for k, v in host_sources.items() if k not in existing}
+            if only:
+                say(
+                    f"   {alias}: keeping {len(only)} log source(s) the host has but "
+                    f"hosts.yaml does not: {', '.join(sorted(only))}"
+                )
+                existing = {**only, **existing}
+            extra_paths = [p for p in host_paths if p not in log_paths[alias]]
+            if extra_paths:
+                say(f"   {alias}: keeping log path(s) from the host: {', '.join(extra_paths)}")
+                log_paths[alias] = [*log_paths[alias], *extra_paths]
         log_sources[alias] = _choose_log_sources(
-            alias,
-            [*ssh_command(), "-o", "BatchMode=yes", alias],
-            existing,
-            args,
-            sudo=args.hardened,
+            alias, ssh_argv, existing, args, sudo=args.hardened
         )
 
     if args.hardened:
@@ -1417,74 +1803,150 @@ def cmd_enroll(args: argparse.Namespace) -> int:
         say(f"\n{BAD} nothing was enrolled")
         return 1
 
-    default_allow = DEFAULT_ALLOW
-    lines = [
-        "# Written by `safereach enroll`.",
-        "#",
-        "# Each host runs safereach-shim behind an SSH forced command, so the key below can",
-        "# invoke nothing else — the allowlist is enforced ON THE HOST, not just here.",
-        "#",
-        "# Note these hosts authenticate as your own account, so a shim bug would carry",
-        "# your privileges. For a dedicated unprivileged account as well:",
-        "#     safereach provision <alias> --admin-user <you>",
-        "",
-        "defaults:",
-        "  audit_log: ~/.local/state/safereach/audit.jsonl",
-        "",
-        "hosts:",
-    ]
-    config_aliases = set(discovery.candidate_aliases())
+    blocks: list[tuple[str, str | None, list[str]]] = []
     for host in enrolled:
         alias = host["alias"]
-        # Only delegate to ~/.ssh/config for aliases that are actually Host entries
-        # there — that path preserves ProxyJump and friends. Anything else (a bare
-        # hostname, or `user@host`) is written explicitly, because asyncssh takes the
-        # connect target literally and would try to resolve "user@host" as a DNS name.
-        # A hardened host connects as the *diag* account, so it must never resolve
-        # through ~/.ssh/config — that would silently reconnect as your own user and
-        # bypass the unprivileged account entirely.
-        chosen = chosen_names.get(alias)
-        if host.get("hardened"):
-            key_name = chosen or _yaml_key(host["hostname"] or alias)
-            connection = [
-                f"    hostname: {host['hostname'] or alias}",
-                f"    user: {host['user']}",
-                f"    port: {host['port']}",
-            ]
-            if host.get("docker_host"):
-                connection.append(f"    docker_host: {host['docker_host']}")
-        elif alias in config_aliases:
-            key_name = chosen or _yaml_key(alias)
-            connection = [f"    ssh_config_host: {alias}"]
-        else:
-            key_name = chosen or _yaml_key(host["hostname"] or alias)
-            connection = [
-                f"    hostname: {host['hostname'] or alias}",
-                f"    user: {host['user']}",
-                f"    port: {host['port']}",
-            ]
-        lines += [
-            f"  {key_name}:",
-            f"    id: {naming.host_id(host['hostname'] or alias, host.get('port') or 22)}",
-            *connection,
-            f"    key: {KEY_PATH}",
-            f'    description: "{host["description"]}"',
-            f"    allow: [{', '.join(default_allow)}]",
-            "    curl_targets: [localhost, 127.0.0.1]",
-            *([f"    elevated: [{', '.join(args.elevated)}]"] if args.elevated else []),
-            *([f"    log_paths: [{', '.join(log_paths[alias])}]"] if log_paths.get(alias) else []),
-            *logsources.yaml_lines(log_sources.get(alias) or {}),
-            "",
+        key_name = chosen_names.get(alias) or _yaml_key(host["hostname"] or alias)
+        blocks.append(
+            (
+                key_name,
+                replaces.get(alias),
+                _host_block(
+                    key_name,
+                    host,
+                    via_ssh_config=alias in config_aliases,
+                    elevated=args.elevated,
+                    log_paths=log_paths.get(alias) or [],
+                    sources=log_sources.get(alias) or {},
+                ),
+            )
+        )
+    return _write_hosts_file(dest, old_text, blocks, replace=args.replace, enrolled=enrolled)
+
+
+#: Header of a hosts.yaml that `enroll` creates. Only written when there is no file yet
+#: (or with --replace): an existing file keeps its own header and comments.
+ENROLL_HEADER = [
+    "# Written by `safereach enroll`.",
+    "#",
+    "# Each host runs safereach-shim behind an SSH forced command, so the key below can",
+    "# invoke nothing else — the allowlist is enforced ON THE HOST, not just here.",
+    "#",
+    "# Hosts enrolled without --hardened authenticate as your own account, so a shim bug",
+    "# would carry your privileges. For a dedicated unprivileged account as well:",
+    "#     safereach enroll <alias> --hardened",
+    "",
+    "defaults:",
+    "  audit_log: ~/.local/state/safereach/audit.jsonl",
+    "",
+    "hosts:",
+]
+
+
+def _host_block(
+    key_name: str,
+    host: dict[str, Any],
+    *,
+    via_ssh_config: bool,
+    elevated: list[str],
+    log_paths: list[str],
+    sources: dict[str, dict[str, str]],
+) -> list[str]:
+    """One host's hosts.yaml block, without line ends."""
+    alias = host["alias"]
+    # Only delegate to ~/.ssh/config for aliases that are actually Host entries there —
+    # that path preserves ProxyJump and friends. Anything else (a bare hostname, or
+    # `user@host`) is written explicitly, because asyncssh takes the connect target
+    # literally and would try to resolve "user@host" as a DNS name. A hardened host
+    # connects as the *diag* account, so it must never resolve through ~/.ssh/config —
+    # that would silently reconnect as your own user and bypass the unprivileged account.
+    if host.get("hardened") or not via_ssh_config:
+        connection = [
+            f"    hostname: {host['hostname'] or alias}",
+            f"    user: {host['user']}",
+            f"    port: {host['port']}",
         ]
+        if host.get("hardened") and host.get("docker_host"):
+            connection.append(f"    docker_host: {host['docker_host']}")
+    else:
+        connection = [f"    ssh_config_host: {alias}"]
+    return [
+        f"  {key_name}:",
+        f"    id: {naming.host_id(host['hostname'] or alias, host.get('port') or 22)}",
+        *connection,
+        f"    key: {KEY_PATH}",
+        f'    description: "{host["description"]}"',
+        f"    allow: [{', '.join(DEFAULT_ALLOW)}]",
+        "    curl_targets: [localhost, 127.0.0.1]",
+        *([f"    elevated: [{', '.join(elevated)}]"] if elevated else []),
+        *([f"    log_paths: [{', '.join(log_paths)}]"] if log_paths else []),
+        *logsources.yaml_lines(sources),
+        "",
+    ]
 
-    dest = Path(args.out).expanduser() if args.out else DEFAULT_CONFIG_PATH
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    dest.write_text("\n".join(lines), encoding="utf-8")
-    dest.chmod(0o600)
 
-    say(f"\n{OK} enrolled {len(enrolled)} host(s); wrote {dest}")
-    say("\nNext:  safereach install")
+def _entry_is_hardened(entry: dict[str, Any]) -> bool:
+    """Whether a hosts.yaml entry connects through a hardened enrolment's diag account.
+
+    The file has no explicit flag, so this reads the marks a hardened enrolment leaves:
+    its description, the docker proxy socket, or a direct connection as `diag`.
+    """
+    if entry.get("ssh_config_host"):
+        return False
+    return (
+        str(entry.get("description") or "").endswith("(hardened)")
+        or str(entry.get("docker_host") or "").startswith("unix:///run/safereach/")
+        or entry.get("user") == "diag"
+    )
+
+
+def _write_hosts_file(
+    dest: Path,
+    old_text: str | None,
+    blocks: list[tuple[str, str | None, list[str]]],
+    *,
+    replace: bool,
+    enrolled: list[dict[str, Any]],
+) -> int:
+    """Merge (or, with --replace, rewrite) hosts.yaml; back it up first; say what changed."""
+    if old_text is None or replace:
+        body = [*ENROLL_HEADER]
+        for _key, _replaces, lines in blocks:
+            body += lines
+        text = "\n".join(body)
+        kept: list[str] = []
+        dropped = (
+            [k for k in hostsfile.entries(old_text) if k not in {b[0] for b in blocks}]
+            if old_text
+            else []
+        )
+        summary = f"{len(blocks)} enrolled ({', '.join(b[0] for b in blocks)})"
+        if dropped:
+            summary += f", {len(dropped)} removed by --replace ({', '.join(dropped)})"
+    else:
+        result = hostsfile.merge(old_text, blocks)
+        text, kept = result.text, result.kept
+        summary = f"{len(blocks)} enrolled ({', '.join(b[0] for b in blocks)})"
+        if kept:
+            summary += f", {len(kept)} kept ({', '.join(kept)})"
+    saved = hostsfile.backup(dest)
+    hostsfile.atomic_write(dest, text)
+    say(f"\n{OK} enrolled {len(enrolled)} host(s); wrote {dest}: {summary}")
+    if saved:
+        say(f"   previous version saved as {saved.name}")
+    say("")
+    _next_steps_after_enroll()
     return 0
+
+
+def _next_steps_after_enroll() -> None:
+    """Suggest `install` only when an agent needs it; otherwise say what does."""
+    missing = _agents_needing_install()
+    if missing:
+        say(f"Next:  safereach install    ({', '.join(missing)} not on {__version__})")
+        say("       then restart your agents.")
+    else:
+        say("Next:  restart your agents to pick up the new hosts.")
 
 
 # --------------------------------------------------------------------------------------
@@ -1678,6 +2140,8 @@ def _fix_stale(
     a fresh probe of its own.
     """
     stale = [alias for marker, alias, detail in rows if marker == BAD and " != expected " in detail]
+    if getattr(args, "force", False):
+        stale += [a for marker, a, detail in rows if marker == BAD and "newer shim" in detail]
     if not stale:
         return rows
     try:
@@ -1689,6 +2153,23 @@ def _fix_stale(
         ok, detail = _update_shim(settings.hosts[alias], settings, args, shim_path, built)
         fixed[alias] = (OK if ok else BAD, alias, f"shim was stale; {detail}")
     return [fixed.get(alias, (m, alias, d)) for m, alias, d in rows]
+
+
+async def _unknown_source(pool: SSHPool, host: HostConfig) -> str | None:
+    """The first hosts.yaml log source the host's own policy does not have, if one is found.
+
+    One read through the enrolled key. The agent is shown hosts.yaml's list, so a host
+    answering "not a log source" for it fails every read_logs while doctor said "ok".
+    """
+    if not host.log_sources:
+        return None
+    name = sorted(host.log_sources)[0]
+    wire = "@logs " + json.dumps({"source": name, "lines": 1})
+    try:
+        res = await pool.run(host, wire, log_output=True)
+    except SSHError:
+        return None
+    return name if NOT_A_SOURCE in (res.stderr + res.stdout) else None
 
 
 async def _probe_hosts(settings: Settings, expected: str) -> list[tuple[str, str, str]]:
@@ -1708,14 +2189,34 @@ async def _probe_hosts(settings: Settings, expected: str) -> list[tuple[str, str
                     return (WARN, host.alias, "client-only: no shim, this key has a shell")
                 return (WARN, host.alias, f"reachable, no shim — run `enroll {host.alias}`")
             if version != expected:
+                if fingerprints.classify(version, expected) == "unknown":
+                    # The host is AHEAD: a newer safereach updated it. Pushing this
+                    # version's shim would be a downgrade, so the advice is the opposite.
+                    return (
+                        BAD,
+                        host.alias,
+                        f"host runs a newer shim {version} than this safereach "
+                        f"{__version__} ({expected}) — update this machine: "
+                        "`uvx safereach@latest install`, then restart your agents",
+                    )
                 # Drift is the realistic failure mode — every release that changes the
                 # spec causes it. `doctor --fix` re-pushes (see cmd_doctor) rather than
                 # telling you to run yet another command.
                 return (
                     BAD,
                     host.alias,
-                    f"shim {version} != expected {expected} — run `doctor --fix` "
-                    f"or `shim-update {host.alias}`",
+                    f"shim {fingerprints.describe(version)} != expected {expected} — run "
+                    f"`doctor --fix` or `shim-update {host.alias}`",
+                )
+            unknown = await _unknown_source(pool, host)
+            if unknown:
+                return (
+                    BAD,
+                    host.alias,
+                    f"shim {version}, but the host does not know log source {unknown!r} that "
+                    "hosts.yaml lists — it is reading a different policy (often a leftover "
+                    "/etc/safereach/config.json, read before the plain-mode one). See "
+                    f"`safereach logs {host.alias} --check`",
                 )
             return (OK, host.alias, f"reachable, shim {version}")
 
@@ -1955,6 +2456,18 @@ def cmd_unenroll(args: argparse.Namespace) -> int:
     )
     say("  - prove the enrolled key no longer works, then drop the entry from hosts.yaml")
     say("")
+    if args.plain_only:
+        plain = PLAIN_CLEANUP_SCRIPT.format(strip=strip_user)
+        say(f"Removing only plain-mode access from {alias}: our key line in your account's")
+        say("authorized_keys, ~/.local/bin/safereach-shim and ~/.config/safereach-shim/.")
+        say("The hardened setup (diag account, /etc/safereach, proxy) and hosts.yaml stay.")
+        if args.dry_run:
+            say(plain)
+            return 0
+        if not args.yes:
+            say("This modifies a remote host. Re-run with --yes to proceed (or --dry-run).")
+            return 1
+        return 0 if _remove_plain_access(alias, _admin_ssh_argv(host, alias, args)) else 1
     if args.dry_run:
         say("--- as the connecting account ---")
         say(user_script)
@@ -2141,7 +2654,68 @@ def cmd_hosts(args: argparse.Namespace) -> int:
     return 0
 
 
+def _agent_rows() -> list[tuple[str, str, str]]:
+    """``(marker, agent, detail)`` for every detected agent's safereach registration.
+
+    "registered" alone hid the real problem in 0.5.2: Claude Desktop was registered, but
+    pinned to 0.5.0. A pin to another version is a problem; no pin is a warning.
+    """
+    rows = []
+    for adapter in ad.detect_all():
+        reg = ad.read_registration(adapter)
+        if reg.state == "unknown":
+            continue  # registered through a CLI whose config this tool does not read
+        if reg.state == "unreadable":
+            rows.append((WARN, adapter.label, f"could not read {reg.path}"))
+        elif reg.state == "absent":
+            rows.append(("  ", adapter.label, "not registered"))
+        elif reg.version == __version__:
+            rows.append((OK, adapter.label, f"registered ({reg.version})"))
+        elif reg.version:
+            rows.append(
+                (
+                    BAD,
+                    adapter.label,
+                    f"registered ({reg.version} — this is {__version__}; run `safereach install`)",
+                )
+            )
+        else:
+            rows.append(
+                (WARN, adapter.label, f"registered, unpinned ({reg.command}); version unknown")
+            )
+    return rows
+
+
+def _agents_needing_install() -> list[str]:
+    """Agents that are detected but not registered, or registered to another version."""
+    return [label for marker, label, detail in _agent_rows() if marker in (BAD, "  ")]
+
+
+def _report_processes() -> int:
+    """`doctor --processes`: running safereach servers, and which are older than this."""
+    procs = ad.server_processes()
+    if not procs:
+        say("   no running safereach servers found")
+        return 0
+    stale = 0
+    for pid, version, _command in procs:
+        if version not in ("?", __version__):
+            stale += 1
+            say(f"{BAD} server pid {pid}: safereach {version} — restart that agent")
+        else:
+            say(f"{OK if version == __version__ else '  '} server pid {pid}: safereach {version}")
+    return stale
+
+
 def cmd_doctor(args: argparse.Namespace) -> int:
+    _read_stdin_password(args)
+    try:
+        return _cmd_doctor(args)
+    finally:
+        sudo.forget_all()
+
+
+def _cmd_doctor(args: argparse.Namespace) -> int:
     problems = 0
 
     try:
@@ -2171,32 +2745,28 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     # Keys and known_hosts, checked locally before any network work.
     for alias, host in settings.hosts.items():
         key = host.expanded_key()
-        if not key.is_file():
-            say(f"{BAD} {alias}: key {key} not found")
-            problems += 1
-            continue
-        mode = stat.S_IMODE(key.stat().st_mode)
-        if mode & 0o077:
-            say(f"{WARN} {alias}: key {key} is mode {mode:04o}; ssh may refuse it")
-            problems += 1
+        # No `key:` means ssh-agent or the default identities: no file to check.
+        if key is not None:
+            if not key.is_file():
+                say(f"{BAD} {alias}: key {key} not found")
+                problems += 1
+                continue
+            mode = stat.S_IMODE(key.stat().st_mode)
+            if mode & 0o077:
+                say(f"{WARN} {alias}: key {key} is mode {mode:04o}; ssh may refuse it")
+                problems += 1
         kh = host.expanded_known_hosts(settings.defaults)
         if not kh.is_file():
             say(f"{BAD} {alias}: known_hosts {kh} not found — host keys cannot be verified")
             problems += 1
 
-    # Agent registrations.
-    for adapter in ad.detect_all():
-        path = adapter.config_path()
-        if path and path.is_file():
-            try:
-                data = json.loads(path.read_text(encoding="utf-8") or "{}")
-                registered = ad.SERVER_KEY in (data.get(adapter.root_key) or {})
-            except Exception:  # noqa: BLE001
-                registered = False
-            say(
-                f"{OK if registered else '  '} {adapter.label}: "
-                f"{'registered' if registered else 'not registered'}"
-            )
+    # Agent registrations, and which version each one will actually launch.
+    for marker, label, detail in _agent_rows():
+        say(f"{marker} {label}: {detail}")
+        if marker == BAD:
+            problems += 1
+    if args.processes:
+        problems += _report_processes()
 
     if args.offline:
         say("\n(skipping connectivity checks: --offline)")
@@ -2279,6 +2849,9 @@ def _scan_sources(
         say(f"{BAD} {host.alias}: log scan failed: {(err or f'exit {code}')[-200:]}")
         return None
     candidates, skipped = logsources.build_candidates(facts, host.log_sources)
+    hint = logsources.access_hint(host.alias, facts)
+    if hint:
+        say(f"{WARN} {hint}")
     if args.accept_detected:
         for c in candidates:
             c.selected = True
@@ -2286,6 +2859,45 @@ def _scan_sources(
         return logsources.choose(host.alias, candidates, skipped, ask=_ask, show=say)
     say(logsources.render_checklist(host.alias, candidates, skipped))
     return {c.name: c.spec for c in candidates if c.selected}
+
+
+#: What the shim says when a source named in hosts.yaml is not in the host's own policy.
+NOT_A_SOURCE = "is not a log source on this host"
+
+
+def _source_row(name: str, code: int, stdout: str, stderr: str) -> tuple[str, str, str]:
+    """One `logs --check` row from the shim's answer to ``@logs``."""
+    first = (stderr.strip().splitlines() or [""])[0]
+    out = stdout.strip()
+    if code not in (0, 1):
+        return BAD, name, first[-160:] or f"exit {code}"
+    # `docker logs` for a container that is gone prints the daemon's error and exits 1;
+    # 0.5.2 printed that as "ok".
+    for line in (out + "\n" + stderr).splitlines():
+        if line.startswith("Error response from daemon:") or line.startswith("Error: No such"):
+            return BAD, name, line.strip()[:160]
+    if not out:
+        return WARN, name, "readable, but empty"
+    return OK, name, out.splitlines()[-1][:100]
+
+
+def policy_drift_hint(alias: str, rejected: int, total: int) -> str:
+    """Why sources hosts.yaml lists are unknown to the host, and what to run."""
+    head = (
+        f"{WARN} {alias}: {rejected} of {total} log source(s) in hosts.yaml are unknown to the host"
+    )
+    if rejected < total:
+        return (
+            f"{head}: they were added to hosts.yaml without updating the host. "
+            f"Re-add them with `safereach logs add {alias} NAME=SPEC`, or re-enrol."
+        )
+    return (
+        f"{head}: it is reading a different policy from the one enrolment wrote — usually a "
+        "leftover /etc/safereach/config.json, which the shim reads before the plain-mode "
+        f"~/.config/safereach-shim/config.json. Enrol it hardened: `safereach enroll {alias} "
+        "--hardened`; or, if nothing on it uses hardened mode, remove the leftover "
+        f"(`ssh {alias} sudo rm /etc/safereach/config.json`) and run `safereach enroll {alias}`."
+    )
 
 
 async def _check_sources(settings: Settings, host: HostConfig) -> list[tuple[str, str, str]]:
@@ -2300,13 +2912,7 @@ async def _check_sources(settings: Settings, host: HostConfig) -> list[tuple[str
             except SSHError as exc:
                 rows.append((BAD, name, str(exc)))
                 continue
-            first = (res.stderr.strip().splitlines() or [""])[0]
-            if res.exit_code not in (0, 1):
-                rows.append((BAD, name, first[-160:] or f"exit {res.exit_code}"))
-            elif not res.stdout.strip():
-                rows.append((WARN, name, "readable, but empty"))
-            else:
-                rows.append((OK, name, res.stdout.strip().splitlines()[-1][:100]))
+            rows.append(_source_row(name, res.exit_code, res.stdout, res.stderr))
     finally:
         await pool.close()
     return rows
@@ -2345,8 +2951,13 @@ def cmd_logs(args: argparse.Namespace) -> int:
             say(f"  {'(path)':<{width}}  {'file':<7} {path} (tail/grep only)")
         if args.check and host.log_sources:
             say("")
-            for marker, name, detail in asyncio.run(_check_sources(settings, host)):
+            rows = asyncio.run(_check_sources(settings, host))
+            for marker, name, detail in rows:
                 say(f"{marker} {name}: {detail}")
+            unknown = sum(1 for _, _, detail in rows if NOT_A_SOURCE in detail)
+            if unknown:
+                say(policy_drift_hint(host.alias, unknown, len(rows)))
+            return 1 if any(marker == BAD for marker, _, _ in rows) else 0
         return 0
 
     sources = dict(host.log_sources)
@@ -2376,8 +2987,11 @@ def cmd_logs(args: argparse.Namespace) -> int:
         return 1
     path = settings.source_path or DEFAULT_CONFIG_PATH
     key = next(k for k, h in settings.hosts.items() if h is host)
-    path.write_text(_set_host_log_sources(path.read_text(encoding="utf-8"), key, sources))
+    text = _set_host_log_sources(path.read_text(encoding="utf-8"), key, sources)
+    hostsfile.backup(path)
+    hostsfile.atomic_write(path, text)
     say(f"{OK} {host.alias}: {len(sources)} log source(s); hosts.yaml updated")
+    say("   Running agents see this after a restart.")
     return 0
 
 
@@ -2508,6 +3122,40 @@ def _ssh_base(args: argparse.Namespace, host: HostConfig, settings: Settings) ->
     return [*ssh_command(), "-p", str(port), f"{args.admin_user}@{host.hostname}"]
 
 
+def _provision_target(
+    host: HostConfig, settings: Settings, args: argparse.Namespace
+) -> tuple[str, int, str, str] | str:
+    """``(hostname, port, admin user, diag user)`` for provision, or why it cannot run.
+
+    An ssh-config entry has no hostname or user of its own (both None in hosts.yaml), so
+    they come from ``ssh -G``; 0.5.2 interpolated them as the string "None" and planned
+    to create a user called None. The diag account is never the admin's own account.
+    """
+    from . import discovery
+
+    if host.uses_ssh_config and host.ssh_config_host:
+        r = discovery.resolve_alias(host.ssh_config_host)
+        hostname, port, admin = r.hostname, r.port, r.user
+        default_diag = "diag"
+    else:
+        hostname, port, admin = host.hostname, host.ssh_port(settings.defaults), args.admin_user
+        default_diag = host.user if host.user and host.user != admin else "diag"
+    diag = args.diag_user or default_diag
+    missing = [
+        what
+        for what, value in (("address", hostname), ("admin user", admin), ("diag user", diag))
+        if not value or str(value) == "None"
+    ]
+    if missing:
+        return f"could not resolve the {' and '.join(missing)} for {host.alias}"
+    if diag == admin:
+        return (
+            f"the diag account would be {diag!r}, your own admin account; "
+            "pass --diag-user with a dedicated name (default: diag)"
+        )
+    return str(hostname), int(port or 22), str(admin), str(diag)
+
+
 def cmd_provision(args: argparse.Namespace) -> int:
     settings = load_settings(args.config)
     try:
@@ -2516,6 +3164,55 @@ def cmd_provision(args: argparse.Namespace) -> int:
         say(f"{BAD} {exc}")
         return 2
 
+    target = _provision_target(host, settings, args)
+    if isinstance(target, str):
+        say(f"{BAD} {target}. Nothing was changed.")
+        return 2
+    hostname, port_n, admin, diag = target
+
+    if host.uses_ssh_config and host.ssh_config_host:
+        # One implementation: an ssh-config host is provisioned exactly as
+        # `enroll <alias> --hardened` would do it, through the same alias, and its
+        # hosts.yaml entry is replaced (merged) with the hardened connection.
+        say(f"About to provision {host.alias} ({admin}@{hostname}:{port_n}) via ssh alias")
+        say(f"{host.ssh_config_host!r}, as `enroll {host.ssh_config_host} --hardened` would:")
+        say(f"  - create unprivileged user {diag!r}, add to systemd-journal and adm")
+        say("  - install /usr/local/bin/safereach-shim and /etc/safereach/config.json")
+        say("  - read-only docker proxy, exact-match sudoers, sshd Match block")
+        say(f"  - remove the old plain-mode key line and shim from {admin!r}, if any")
+        say(f"  - update {host.alias!r} in hosts.yaml to connect as {diag!r}")
+        say("")
+        if args.dry_run:
+            return 0
+        if not args.yes:
+            say(
+                "This modifies a remote host. Re-run with --yes to proceed (or --dry-run to inspect)."
+            )
+            return 1
+        enroll_args = build_parser().parse_args(
+            [
+                *(["--config", str(settings.source_path)] if settings.source_path else []),
+                "enroll",
+                host.ssh_config_host,
+                "--hardened",
+                "--name",
+                host.alias,
+                "--diag-user",
+                diag,
+                "--no-discover",
+                *(["--no-prompt"] if not sys.stdin.isatty() else []),
+                *(["--sudo-password-stdin"] if args.sudo_password_stdin else []),
+                *[
+                    a
+                    for e in sorted(host.elevated)
+                    if e in ELEVATED_RECIPES
+                    for a in ("--elevated", e)
+                ],
+            ]
+        )
+        return cmd_enroll(enroll_args)
+
+    host = host.model_copy(update={"user": diag})
     pub = Path(str(host.expanded_key()) + ".pub")
     if not pub.is_file():
         say(f"{BAD} public key {pub} not found (expected alongside the private key)")
@@ -2595,7 +3292,22 @@ def cmd_provision(args: argparse.Namespace) -> int:
     return 0
 
 
+def _read_stdin_password(args: argparse.Namespace) -> None:
+    """--sudo-password-stdin: read the line now, before any ssh can inherit stdin."""
+    args.stdin_password = []
+    if getattr(args, "sudo_password_stdin", False):
+        args.stdin_password.append(sys.stdin.readline().rstrip("\r\n"))
+
+
 def cmd_shim_update(args: argparse.Namespace) -> int:
+    _read_stdin_password(args)
+    try:
+        return _cmd_shim_update(args)
+    finally:
+        sudo.forget_all()
+
+
+def _cmd_shim_update(args: argparse.Namespace) -> int:
     settings = load_settings(args.config)
     if args.all:
         hosts = list(settings.hosts.values())
@@ -2618,6 +3330,22 @@ def cmd_shim_update(args: argparse.Namespace) -> int:
 
     failures = 0
     for host in hosts:
+        if not args.force:
+            # Never replace a shim this version does not know with an older one: that
+            # host was most likely updated by a newer safereach.
+            try:
+                current, _code = asyncio.run(_probe_one(settings, host))
+            except SSHError:
+                current = None
+            if current and fingerprints.classify(current, expected) == "unknown":
+                say(
+                    f"{BAD} {host.alias}: the host runs shim {current}, which this safereach "
+                    f"{__version__} does not know — most likely a newer release. Not "
+                    "downgrading it. Update this machine (`uvx safereach@latest install`), "
+                    "or pass --force to push this version's shim anyway."
+                )
+                failures += 1
+                continue
         ok, detail = _update_shim(host, settings, args, shim_path, expected)
         say(f"{OK if ok else BAD} {host.alias}: {detail}")
         failures += not ok
@@ -2646,6 +3374,20 @@ if [ -e /usr/local/bin/safereach-shim ]; then
     fi
 fi
 echo "UPDATED=$updated"
+"""
+
+
+#: Installs the root-owned shim; run under `sudo -S` (see safereach.sudo) when sudo wants
+#: a password. The shim travels base64-encoded inside the script, because stdin carries
+#: the password and the script itself.
+ROOT_SHIM_SCRIPT = r"""set -eu
+d=$(mktemp -d /tmp/safereach.XXXXXX)
+trap 'rm -rf "$d"' EXIT
+base64 -d > "$d/safereach-shim" <<'SHIMB64'
+{b64}
+SHIMB64
+install -o root -g root -m 0755 "$d/safereach-shim" /usr/local/bin/safereach-shim
+echo "ROOT_UPDATED=1"
 """
 
 
@@ -2682,26 +3424,51 @@ def _update_shim(
             False,
             f"could not reach the host as an administrator: {err[-200:] or 'exit ' + str(proc.returncode)}",
         )
-    if not info.get("UPDATED", "").strip():
+    if not info.get("UPDATED", "").strip() and not info.get("ROOT_NEEDS_SUDO"):
         return False, (
             "no safereach-shim found to update — this host is not enrolled; "
             f"run `safereach enroll {host.ssh_config_host or host.alias}`"
         )
+
+    updated = info["UPDATED"].strip() if info.get("UPDATED", "").strip() else ""
+    root_failed = ""
+    if info.get("ROOT_NEEDS_SUDO"):
+        # The root-owned (hardened) shim needs sudo, and `sudo -n` was refused: ask for
+        # the password, as `enroll --hardened` does, and install it under `sudo -S`.
+        if _ensure_sudo_on(
+            host.alias,
+            ssh_argv,
+            args,
+            getattr(args, "stdin_password", []),
+            known_needed=True,
+        ):
+            root = sudo.run(
+                ssh_argv,
+                "bash -s",
+                ROOT_SHIM_SCRIPT.format(b64=base64.b64encode(shim_path.read_bytes()).decode()),
+                timeout=120,
+            )
+            if root.returncode == 0 and "ROOT_UPDATED=1" in root.stdout:
+                updated = f"{updated} root".strip()
+            else:
+                root_failed = (root.stderr or root.stdout).strip()[-160:] or "failed"
+        else:
+            root_failed = "no sudo"
 
     try:
         version, _code = asyncio.run(_probe_one(settings, host))
     except SSHError as exc:
         return False, f"shim copied, but the enrolled key could not connect: {exc}"
     if version == expected:
-        return (
-            True,
-            f"updated to {expected} ({info['UPDATED'].strip()}), verified with the enrolled key",
+        return (True, f"updated to {expected} ({updated}), verified with the enrolled key")
+    hint = ""
+    if root_failed == "no sudo":
+        hint = (
+            " — its shim is root-owned and sudo needs a password: run in a terminal, "
+            "or pass --sudo-password-stdin"
         )
-    hint = (
-        " — its shim is root-owned; re-run with --via <alias with passwordless sudo>"
-        if info.get("ROOT_NEEDS_SUDO")
-        else ""
-    )
+    elif root_failed:
+        hint = f" — installing the root-owned shim failed: {root_failed}"
     return False, f"enrolled key still reports {version or 'no shim'}, expected {expected}{hint}"
 
 
@@ -2738,7 +3505,7 @@ setting up servers
   shim-build                    write the remote validator to a file, no deploy
 
 connecting agents
-  install                       register this server with your AI agents
+  install                       register with your agents, then update stale hosts
   uninstall                     remove that registration
 
 checking and debugging
@@ -2759,7 +3526,7 @@ launch it; you rarely need to run it that way yourself.
 #: prose that wants editing, and the call sites are already dense with arguments.
 SUBCOMMAND_DESCRIPTIONS = {
     "init": "Write a starter hosts.yaml you can edit by hand.\n\nMost people do not need this — `enroll` writes the file for you.",
-    "install": "Register safereach with your AI agents.\n\nDetects Claude Code, Claude Desktop, Codex, Cursor, Windsurf, VS Code, Zed\nand Gemini CLI, and merges into each config without disturbing any other MCP\nservers you have. Safe to re-run.",
+    "install": "Register safereach with your AI agents.\n\nDetects Claude Code, Claude Desktop, Codex, Cursor, Windsurf, VS Code, Zed\nand Gemini CLI, and merges into each config without disturbing any other MCP\nservers you have. Safe to re-run.\n\nThen checks every host in hosts.yaml and updates any still on an older shim,\nas `doctor --fix` would (asking for a sudo password where needed). A host on a\nnewer shim is never touched. --no-host-update only reports; --no-host-check\nleaves the hosts alone.",
     "uninstall": "Remove safereach's registration from your agents.\n\nRemoves only safereach's own entry; other MCP servers are untouched.",
     "enroll": "Set up hosts over the SSH access you already have. No sudo needed.\n\nGenerates a dedicated keypair, installs the remote validator, and pins the key\nto a forced command so it can invoke nothing else. Your existing\nauthorized_keys entries are left alone.\n\nAdd --hardened to also create an unprivileged account with read-only Docker\naccess (needs sudo on the target, once).",
     "discover": "Show which servers in ~/.ssh/config you can reach with your existing keys.\n\nRead-only: changes nothing locally or remotely. Useful before `enroll`.",
@@ -2790,7 +3557,7 @@ COMMAND_GROUPS: list[tuple[str, list[tuple[str, str]]]] = [
     (
         "Connecting agents",
         [
-            ("install", "register this server with your AI agents"),
+            ("install", "register with your agents, then update stale hosts"),
             ("uninstall", "remove that registration"),
         ],
     ),
@@ -2903,7 +3670,31 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="register `uvx safereach` without a version pin (not recommended)",
     )
-    p.set_defaults(func=cmd_install, remove=False)
+    p.add_argument(
+        "--no-host-update",
+        action="store_true",
+        help="only report hosts still on an older shim; do not update them",
+    )
+    p.add_argument(
+        "--no-host-check",
+        action="store_true",
+        help="leave the hosts alone entirely: no check, no update",
+    )
+    p.add_argument(
+        "--via", metavar="SSH_ALIAS", help="host update: ssh_config alias with admin access"
+    )
+    p.add_argument(
+        "--admin-user",
+        default=os.environ.get("USER", "root"),
+        help="host update: account used as admin@hostname when no alias resolves to the host",
+    )
+    p.add_argument(
+        "--sudo-password-stdin",
+        action="store_true",
+        help="host update: a root-owned shim behind a sudo that needs a password; read it "
+        "from the first line of stdin instead of prompting",
+    )
+    p.set_defaults(func=cmd_install, remove=False, force=False)
 
     p = sub.add_parser("uninstall", help="remove this server's registration")
     p.add_argument("agents", nargs="*")
@@ -2911,7 +3702,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--list", action="store_true")
     p.add_argument("--launcher", choices=["auto", "uvx", "script"], default="auto")
     p.add_argument("--unpinned", action="store_true")
-    p.set_defaults(func=cmd_install, remove=True)
+    p.set_defaults(func=cmd_install, remove=True, no_host_check=True, no_host_update=True)
 
     p = sub.add_parser(
         "enroll",
@@ -2919,7 +3710,13 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p.add_argument("hosts", nargs="*", help="aliases to enroll")
     p.add_argument("--all", action="store_true", help="every reachable host in ~/.ssh/config")
-    p.add_argument("--out", help="where to write hosts.yaml")
+    p.add_argument("--out", help="where to write hosts.yaml (merged into if it exists)")
+    p.add_argument(
+        "--replace",
+        action="store_true",
+        help="rewrite hosts.yaml with only the hosts in this run, instead of merging; "
+        "also allows re-enrolling a hardened host without --hardened",
+    )
     p.add_argument("--name", help="name for a single-host enrolment")
     p.add_argument("--names", metavar="FILE", help="apply names from a YAML file")
     p.add_argument(
@@ -2940,6 +3737,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="create a dedicated unprivileged user with read-only docker (needs sudo on the host)",
     )
     p.add_argument("--diag-user", default="diag", help="account name for --hardened")
+    p.add_argument(
+        "--sudo-password-stdin",
+        action="store_true",
+        help="--hardened on a host whose sudo needs a password: read it from the first "
+        "line of stdin instead of prompting (it is never put in argv or a file)",
+    )
     p.add_argument(
         "--proxy-port", type=int, default=2375, help="localhost port for the docker proxy"
     )
@@ -3023,6 +3826,12 @@ def build_parser() -> argparse.ArgumentParser:
         default=os.environ.get("USER", "root"),
         help="account with sudo, used as admin@hostname when no alias resolves to the host",
     )
+    p.add_argument(
+        "--plain-only",
+        action="store_true",
+        help="remove only the plain-mode key line and user-local shim from your account, "
+        "keeping the hardened setup and the hosts.yaml entry",
+    )
     p.add_argument("--remove-user", action="store_true", help="delete the diag account too")
     p.add_argument("--purge-log", action="store_true", help="delete the host audit log too")
     p.add_argument(
@@ -3070,7 +3879,23 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = sub.add_parser("doctor", help="verify config, keys, connectivity and shim versions")
     p.add_argument("--offline", action="store_true", help="skip network checks")
+    p.add_argument(
+        "--processes",
+        action="store_true",
+        help="also list running safereach servers and flag ones older than this version",
+    )
     p.add_argument("--fix", action="store_true", help="re-push the shim to any drifted host")
+    p.add_argument(
+        "--force",
+        action="store_true",
+        help="--fix: also replace a shim NEWER than this version (a downgrade)",
+    )
+    p.add_argument(
+        "--sudo-password-stdin",
+        action="store_true",
+        help="a root-owned (hardened) shim on a host whose sudo needs a password: read it "
+        "from the first line of stdin instead of prompting",
+    )
     p.add_argument(
         "--via", metavar="SSH_ALIAS", help="--fix: ssh_config alias with admin access to the host"
     )
@@ -3090,6 +3915,16 @@ def build_parser() -> argparse.ArgumentParser:
         default=os.environ.get("USER", "root"),
         help="the account with sudo on the target (NOT the diag user)",
     )
+    p.add_argument(
+        "--diag-user",
+        default=None,
+        help="the unprivileged account to create (default: diag; never your own account)",
+    )
+    p.add_argument(
+        "--sudo-password-stdin",
+        action="store_true",
+        help="read the admin account's sudo password from stdin (ssh-config hosts)",
+    )
     p.add_argument("--yes", action="store_true", help="proceed without confirmation")
     p.add_argument("--dry-run", action="store_true", help="print what would run")
     p.set_defaults(func=cmd_provision)
@@ -3097,6 +3932,17 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("shim-update", help="rebuild and redeploy the shim")
     p.add_argument("host", nargs="?")
     p.add_argument("--all", action="store_true")
+    p.add_argument(
+        "--force",
+        action="store_true",
+        help="replace a shim this version does not know (most likely newer) anyway",
+    )
+    p.add_argument(
+        "--sudo-password-stdin",
+        action="store_true",
+        help="a root-owned (hardened) shim on a host whose sudo needs a password: read it "
+        "from the first line of stdin instead of prompting",
+    )
     p.add_argument(
         "--via", metavar="SSH_ALIAS", help="ssh_config alias with admin access to the host"
     )
