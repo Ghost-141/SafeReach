@@ -287,6 +287,68 @@ def test_hardened_reenrol_through_a_password_sudo_account(host: rig.Host) -> Non
 
 
 # --------------------------------------------------------------------------------------
+# After `install`: which hosts are behind, and updating a root-owned shim through a
+# sudo that wants a password
+# --------------------------------------------------------------------------------------
+
+OLD_FP = "230f8a1d93ee"  # 0.5.0–0.5.1
+
+
+def test_a_stale_root_shim_is_reported_by_install(host: rig.Host) -> None:
+    # Make the hardened shim report 0.5.0's stamp, as a host the update never reached.
+    host.exec(
+        "sed",
+        "-i",
+        f's/^SHIM_VERSION = "1e1bfc69aca4"/SHIM_VERSION = "{OLD_FP}"/',
+        "/usr/local/bin/safereach-shim",
+    )
+    code, out = _safereach(host, "install", "cursor", "--launcher", "script")
+    assert code == 0, out
+    assert "1 host(s) still run an older shim" in out, out
+    assert f"{host.alias} ({OLD_FP} (0.5.0–0.5.1))" in out
+    assert "safereach doctor --fix" in out
+    assert "could not check: other-box" in out
+
+
+def test_doctor_fix_without_a_way_to_ask_says_how(host: rig.Host) -> None:
+    code, out = _safereach(host, "doctor", "--fix", "--via", OPS2_ALIAS)
+    assert code == 1
+    assert "--sudo-password-stdin" in out
+    assert OLD_FP in host.exec("grep", "^SHIM_VERSION", "/usr/local/bin/safereach-shim")
+
+
+def test_doctor_fix_updates_the_root_shim_with_a_password(host: rig.Host) -> None:
+    code, out = _safereach(
+        host,
+        "doctor",
+        "--fix",
+        "--via",
+        OPS2_ALIAS,
+        "--sudo-password-stdin",
+        stdin=SUDO_PASSWORD + "\n",
+    )
+    assert "updated to 1e1bfc69aca4 (root), verified with the enrolled key" in out, out
+    assert SUDO_PASSWORD not in out
+    assert host.exec("stat", "-c", "%U:%G %a", "/usr/local/bin/safereach-shim").strip() == (
+        "root:root 755"
+    )
+    logs = host.exec(
+        "bash",
+        "-c",
+        "journalctl --no-pager 2>/dev/null; cat /var/log/auth.log 2>/dev/null",
+        check=False,
+    )
+    assert SUDO_PASSWORD not in logs
+
+
+def test_install_then_reports_every_reachable_host_current(host: rig.Host) -> None:
+    code, out = _safereach(host, "install", "cursor", "--launcher", "script")
+    assert code == 0, out
+    assert f"up to date: {host.alias}" in out
+    assert "older shim" not in out
+
+
+# --------------------------------------------------------------------------------------
 # Item 3: provision on an ssh-config host
 # --------------------------------------------------------------------------------------
 

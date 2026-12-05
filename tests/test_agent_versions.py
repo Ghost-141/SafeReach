@@ -24,6 +24,8 @@ def home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     monkeypatch.setattr(ad, "_has", lambda b: b == "claude")
     monkeypatch.setattr(ad, "desktop_running", lambda: False)
     monkeypatch.setattr(ad, "server_processes", lambda: [])
+    # Never probe the real hosts in ~/.config/safereach from a unit test.
+    monkeypatch.setattr(cli, "_check_hosts_after_install", lambda args: None)
     return tmp_path
 
 
@@ -214,3 +216,56 @@ def test_enroll_suggests_install_only_when_needed(
     err = capsys.readouterr().err
     assert "safereach install" not in err
     assert "restart your agents" in err
+
+
+# --------------------------------------------------------------------------------------
+# install checks which hosts this version will refuse
+# --------------------------------------------------------------------------------------
+
+
+def _check(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, states) -> None:
+    path = tmp_path / "hosts.yaml"
+    path.write_text("hosts:\n  a:\n    hostname: h\n    user: u\n")
+
+    async def fake(settings, expected):
+        return states
+
+    monkeypatch.setattr(cli, "_shim_states", fake)
+    cli._check_hosts_after_install(
+        cli.build_parser().parse_args(["--config", str(path), "install"])
+    )
+
+
+def test_install_names_hosts_still_on_an_older_shim(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture
+) -> None:
+    _check(
+        tmp_path,
+        monkeypatch,
+        [
+            ("dgx", "older", "230f8a1d93ee"),
+            ("web", "current", "x"),
+            ("gone", "unreachable", "timed out"),
+        ],
+    )
+    err = capsys.readouterr().err
+    assert "1 host(s) still run an older shim" in err and "dgx (230f8a1d93ee (0.5.0–0.5.1))" in err
+    assert "safereach doctor --fix" in err
+    assert "could not check: gone: timed out" in err
+    assert "up to date: web" in err
+
+
+def test_install_says_when_no_host_needs_an_update(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture
+) -> None:
+    _check(tmp_path, monkeypatch, [("a", "current", "x"), ("b", "current", "x")])
+    err = capsys.readouterr().err
+    assert "no host update needed" in err and "doctor --fix" not in err
+
+
+def test_install_does_not_advise_updating_a_newer_host(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture
+) -> None:
+    _check(tmp_path, monkeypatch, [("a", "unknown", "ffffffffffff")])
+    err = capsys.readouterr().err
+    assert "newer shim than this version on: a" in err and "doctor --fix" not in err

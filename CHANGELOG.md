@@ -51,6 +51,17 @@ safereach doctor --processes        # then restart any agent it lists as older
   from `~/.claude.json` instead of being skipped. `doctor --processes` lists running
   safereach servers and flags older ones to restart. `doctor` also no longer crashes on a
   host entry with no `key:`.
+- **`install` says which hosts are still on an older shim.** It changes nothing on a
+  host, so after a release that changes the shim every host kept the old one and was
+  refused — which looked like the update never reached the servers. `install` now ends
+  with a read-only check of every host (`--no-host-check` skips it): the hosts that are
+  behind are named, with `safereach doctor --fix` to update them; when none are, it says
+  no host update is needed.
+- **`doctor --fix` and `shim-update` update a root-owned shim when sudo wants a
+  password.** They used `sudo -n` only, so a hardened host whose admin's sudo asks for a
+  password stayed on the old shim. They now ask for it (or read
+  `--sudo-password-stdin`), the same way `enroll --hardened` does, and still prove the
+  update with the enrolled key.
 - **`install` warns when Claude Desktop is running**, reads every config back after
   writing it, names the agents to restart, and warns about older servers still running.
 - **Next steps fit the situation.** `enroll` suggests `install` only when an agent is not
@@ -64,8 +75,9 @@ safereach doctor --processes        # then restart any agent it lists as older
   changes nothing and is named, with a hint when the line looks like a command.
 
 Checked end to end on the test rig (`tests/e2e/test_setup_upgrade.py`): the 0.5.2 rollout
-path, including a second admin whose sudo wants a password, with the password checked
-absent from the host's journal and auth log.
+path, including a second admin whose sudo wants a password (enrolment, and a stale
+root-owned shim reported by `install` then updated by `doctor --fix`), with the password
+checked absent from the host's journal and auth log.
 
 ## 0.5.2 — searching rotated logs
 

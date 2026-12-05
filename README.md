@@ -255,6 +255,10 @@ safereach shim-update --all         # when the release changed the allowlist or 
 safereach enroll <host> --hardened  # when the release changed root-owned host state
 ```
 
+`install` never changes a host, but from 0.5.3 it ends by checking every host and names
+any still on an older shim, so you know whether `doctor --fix` is needed. Where sudo asks
+for a password, `doctor --fix` asks for it too (or takes `--sudo-password-stdin`).
+
 Coming from 0.4.0: `install`, then `safereach doctor --fix` — it updates the shim on
 every stale host, plain or hardened, and checks each one with the enrolled key. Then
 `safereach logs scan <host>` to pick each host's log sources. Coming from 0.1.1? Go

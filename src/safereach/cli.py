@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import base64
 import json
 import os
 import re
@@ -167,6 +168,8 @@ def cmd_install(args: argparse.Namespace) -> int:
 
     if restart:
         say(f"\nRestart {', '.join(restart)} to pick up the change.")
+    if not args.remove and not args.no_host_check:
+        _check_hosts_after_install(args)
     if not args.remove:
         older = sorted(
             {v for _pid, v, _cmd in ad.server_processes() if v not in ("?", __version__)}
@@ -177,6 +180,75 @@ def cmd_install(args: argparse.Namespace) -> int:
                 "the agents that started them (`safereach doctor --processes` lists them)."
             )
     return 1 if failures else 0
+
+
+async def _shim_states(settings: Settings, expected: str) -> list[tuple[str, str, str]]:
+    """``(alias, state, detail)`` per host: current, older, unknown, none or unreachable."""
+    pool = SSHPool(settings.defaults)
+
+    async def one(host: HostConfig) -> tuple[str, str, str]:
+        try:
+            version, _code = await pool.shim_probe(host)
+        except SSHError as exc:
+            return host.alias, "unreachable", str(exc).splitlines()[0][:120]
+        if version is None:
+            return host.alias, "none", ""
+        return host.alias, fingerprints.classify(version, expected), version
+
+    try:
+        return list(await asyncio.gather(*(one(h) for h in settings.hosts.values())))
+    finally:
+        await pool.close()
+
+
+def _check_hosts_after_install(args: argparse.Namespace) -> None:
+    """After repointing the agents, say which hosts this version will refuse.
+
+    `install` changes nothing on a host. When a release changes the shim, every host
+    stays on the old one until `doctor --fix` runs, and the agent refuses them all —
+    which looked like "the update did not reach the servers". Read-only: one probe per
+    host with the enrolled key.
+    """
+    try:
+        settings = load_settings(args.config)
+    except (FileNotFoundError, ValueError):
+        return
+    if not settings.hosts:
+        return
+    expected = fingerprint(load_command_spec())
+    say(f"\nChecking {len(settings.hosts)} host(s) against this version's shim {expected}…")
+    try:
+        states = asyncio.run(_shim_states(settings, expected))
+    except Exception as exc:  # noqa: BLE001 - a check, never a reason to fail install
+        say(f"{WARN} could not check the hosts: {exc}")
+        return
+    by: dict[str, list[str]] = {}
+    for alias, state, detail in states:
+        label = alias
+        if state == "older":
+            label = f"{alias} ({fingerprints.describe(detail)})"
+        elif state == "unreachable":
+            label = f"{alias}: {detail}"
+        by.setdefault(state, []).append(label)
+    if by.get("older"):
+        say(
+            f"{WARN} {len(by['older'])} host(s) still run an older shim, and this version "
+            f"refuses them until they are updated: {', '.join(by['older'])}"
+        )
+        say("   Update them now:  safereach doctor --fix")
+    if by.get("unknown"):
+        say(
+            f"{WARN} newer shim than this version on: {', '.join(by['unknown'])} — "
+            "install a newer safereach rather than updating those hosts"
+        )
+    if by.get("none"):
+        say(f"{WARN} no shim answered on: {', '.join(by['none'])} — run `safereach doctor`")
+    if by.get("unreachable"):
+        say(f"   could not check: {'; '.join(by['unreachable'])}")
+    if by.get("current") and len(by["current"]) == len(states):
+        say(f"{OK} every host already runs shim {expected}; no host update needed")
+    elif by.get("current"):
+        say(f"{OK} up to date: {', '.join(by['current'])}")
 
 
 # --------------------------------------------------------------------------------------
@@ -1434,14 +1506,29 @@ def _ensure_sudo(alias: str, args: argparse.Namespace, stdin_password: list[str]
     --sudo-password-stdin (one line, read once for the whole run) or a local `getpass`
     prompt, is checked with `sudo -S true`, and is held only for this run.
     """
+    return _ensure_sudo_on(
+        alias, [*ssh_command(), "-o", "BatchMode=yes", alias], args, stdin_password
+    )
+
+
+def _ensure_sudo_on(
+    alias: str,
+    ssh_argv: list[str],
+    args: argparse.Namespace,
+    stdin_password: list[str],
+    *,
+    known_needed: bool = False,
+) -> bool:
+    """`_ensure_sudo` for any admin route; ``known_needed`` skips the passwordless probe."""
     import getpass
 
-    ssh_argv = [*ssh_command(), "-o", "BatchMode=yes", alias]
-    if sudo.passwordless(ssh_argv):
+    if sudo.has_password(ssh_argv):
         return True
-    if args.sudo_password_stdin:
+    if not known_needed and sudo.passwordless(ssh_argv):
+        return True
+    if getattr(args, "sudo_password_stdin", False):
         password = stdin_password[0] if stdin_password else ""
-    elif args.no_prompt or not sys.stdin.isatty():
+    elif getattr(args, "no_prompt", False) or not sys.stdin.isatty():
         say(
             f"{BAD} {alias}: sudo needs a password there and this run cannot ask "
             "(--no-prompt or no terminal). Run it in a terminal, or pass "
@@ -2535,6 +2622,14 @@ def _report_processes() -> int:
 
 
 def cmd_doctor(args: argparse.Namespace) -> int:
+    _read_stdin_password(args)
+    try:
+        return _cmd_doctor(args)
+    finally:
+        sudo.forget_all()
+
+
+def _cmd_doctor(args: argparse.Namespace) -> int:
     problems = 0
 
     try:
@@ -3073,7 +3168,22 @@ def cmd_provision(args: argparse.Namespace) -> int:
     return 0
 
 
+def _read_stdin_password(args: argparse.Namespace) -> None:
+    """--sudo-password-stdin: read the line now, before any ssh can inherit stdin."""
+    args.stdin_password = []
+    if getattr(args, "sudo_password_stdin", False):
+        args.stdin_password.append(sys.stdin.readline().rstrip("\r\n"))
+
+
 def cmd_shim_update(args: argparse.Namespace) -> int:
+    _read_stdin_password(args)
+    try:
+        return _cmd_shim_update(args)
+    finally:
+        sudo.forget_all()
+
+
+def _cmd_shim_update(args: argparse.Namespace) -> int:
     settings = load_settings(args.config)
     if args.all:
         hosts = list(settings.hosts.values())
@@ -3143,6 +3253,20 @@ echo "UPDATED=$updated"
 """
 
 
+#: Installs the root-owned shim; run under `sudo -S` (see safereach.sudo) when sudo wants
+#: a password. The shim travels base64-encoded inside the script, because stdin carries
+#: the password and the script itself.
+ROOT_SHIM_SCRIPT = r"""set -eu
+d=$(mktemp -d /tmp/safereach.XXXXXX)
+trap 'rm -rf "$d"' EXIT
+base64 -d > "$d/safereach-shim" <<'SHIMB64'
+{b64}
+SHIMB64
+install -o root -g root -m 0755 "$d/safereach-shim" /usr/local/bin/safereach-shim
+echo "ROOT_UPDATED=1"
+"""
+
+
 def _update_shim(
     host: HostConfig,
     settings: Settings,
@@ -3176,26 +3300,51 @@ def _update_shim(
             False,
             f"could not reach the host as an administrator: {err[-200:] or 'exit ' + str(proc.returncode)}",
         )
-    if not info.get("UPDATED", "").strip():
+    if not info.get("UPDATED", "").strip() and not info.get("ROOT_NEEDS_SUDO"):
         return False, (
             "no safereach-shim found to update — this host is not enrolled; "
             f"run `safereach enroll {host.ssh_config_host or host.alias}`"
         )
+
+    updated = info["UPDATED"].strip() if info.get("UPDATED", "").strip() else ""
+    root_failed = ""
+    if info.get("ROOT_NEEDS_SUDO"):
+        # The root-owned (hardened) shim needs sudo, and `sudo -n` was refused: ask for
+        # the password, as `enroll --hardened` does, and install it under `sudo -S`.
+        if _ensure_sudo_on(
+            host.alias,
+            ssh_argv,
+            args,
+            getattr(args, "stdin_password", []),
+            known_needed=True,
+        ):
+            root = sudo.run(
+                ssh_argv,
+                "bash -s",
+                ROOT_SHIM_SCRIPT.format(b64=base64.b64encode(shim_path.read_bytes()).decode()),
+                timeout=120,
+            )
+            if root.returncode == 0 and "ROOT_UPDATED=1" in root.stdout:
+                updated = f"{updated} root".strip()
+            else:
+                root_failed = (root.stderr or root.stdout).strip()[-160:] or "failed"
+        else:
+            root_failed = "no sudo"
 
     try:
         version, _code = asyncio.run(_probe_one(settings, host))
     except SSHError as exc:
         return False, f"shim copied, but the enrolled key could not connect: {exc}"
     if version == expected:
-        return (
-            True,
-            f"updated to {expected} ({info['UPDATED'].strip()}), verified with the enrolled key",
+        return (True, f"updated to {expected} ({updated}), verified with the enrolled key")
+    hint = ""
+    if root_failed == "no sudo":
+        hint = (
+            " — its shim is root-owned and sudo needs a password: run in a terminal, "
+            "or pass --sudo-password-stdin"
         )
-    hint = (
-        " — its shim is root-owned; re-run with --via <alias with passwordless sudo>"
-        if info.get("ROOT_NEEDS_SUDO")
-        else ""
-    )
+    elif root_failed:
+        hint = f" — installing the root-owned shim failed: {root_failed}"
     return False, f"enrolled key still reports {version or 'no shim'}, expected {expected}{hint}"
 
 
@@ -3397,6 +3546,11 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="register `uvx safereach` without a version pin (not recommended)",
     )
+    p.add_argument(
+        "--no-host-check",
+        action="store_true",
+        help="skip checking which hosts still run an older shim (read-only probe)",
+    )
     p.set_defaults(func=cmd_install, remove=False)
 
     p = sub.add_parser("uninstall", help="remove this server's registration")
@@ -3405,7 +3559,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--list", action="store_true")
     p.add_argument("--launcher", choices=["auto", "uvx", "script"], default="auto")
     p.add_argument("--unpinned", action="store_true")
-    p.set_defaults(func=cmd_install, remove=True)
+    p.set_defaults(func=cmd_install, remove=True, no_host_check=True)
 
     p = sub.add_parser(
         "enroll",
@@ -3594,6 +3748,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="--fix: also replace a shim NEWER than this version (a downgrade)",
     )
     p.add_argument(
+        "--sudo-password-stdin",
+        action="store_true",
+        help="a root-owned (hardened) shim on a host whose sudo needs a password: read it "
+        "from the first line of stdin instead of prompting",
+    )
+    p.add_argument(
         "--via", metavar="SSH_ALIAS", help="--fix: ssh_config alias with admin access to the host"
     )
     p.add_argument(
@@ -3633,6 +3793,12 @@ def build_parser() -> argparse.ArgumentParser:
         "--force",
         action="store_true",
         help="replace a shim this version does not know (most likely newer) anyway",
+    )
+    p.add_argument(
+        "--sudo-password-stdin",
+        action="store_true",
+        help="a root-owned (hardened) shim on a host whose sudo needs a password: read it "
+        "from the first line of stdin instead of prompting",
     )
     p.add_argument(
         "--via", metavar="SSH_ALIAS", help="ssh_config alias with admin access to the host"

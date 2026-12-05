@@ -348,3 +348,79 @@ def test_passwordless_probe_does_not_inherit_stdin(monkeypatch: pytest.MonkeyPat
     monkeypatch.setattr(sudo.subprocess, "run", fake_run)
     sudo.passwordless(["ssh", "dgx"])
     assert seen.get("stdin") is subprocess.DEVNULL
+
+
+# --------------------------------------------------------------------------------------
+# shim-update / doctor --fix on a root-owned shim whose sudo wants a password
+# --------------------------------------------------------------------------------------
+
+
+def _root_needs_sudo(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, version_after: str):
+    from safereach.config import HostConfig, Settings
+
+    shim = tmp_path / "shim"
+    shim.write_bytes(b"#!/usr/bin/env python3\nSHIM\n")
+
+    def first_call(cmd, **kw):
+        return subprocess.CompletedProcess(cmd, 0, b"ROOT_NEEDS_SUDO=1\nUPDATED=\n", b"")
+
+    monkeypatch.setattr(cli.subprocess, "run", first_call)
+    monkeypatch.setattr(cli, "_admin_ssh_argv", lambda h, a, args: ["ssh", "dgx-admin"])
+
+    async def probe(settings, host):
+        return version_after, 0
+
+    monkeypatch.setattr(cli, "_probe_one", probe)
+    host = HostConfig(alias="dgx", hostname="10.0.0.9", user="diag")
+    return host, Settings(hosts={"dgx": host}), shim
+
+
+def test_root_shim_is_installed_with_the_sudo_password(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import base64
+
+    host, settings, shim = _root_needs_sudo(monkeypatch, tmp_path, "1e1bfc69aca4")
+    monkeypatch.setattr(sudo, "verify", lambda argv, pw: pw == "pw")
+    sent: dict = {}
+
+    def root_run(argv, inner, body, timeout=None):
+        sent["argv"], sent["body"] = argv, body
+        return subprocess.CompletedProcess(argv, 0, "ROOT_UPDATED=1\n", "")
+
+    monkeypatch.setattr(sudo, "run", root_run)
+    args = build_parser().parse_args(["shim-update", "dgx", "--sudo-password-stdin"])
+    args.stdin_password = ["pw"]
+    ok, detail = cli._update_shim(host, settings, args, shim, "1e1bfc69aca4")
+    assert ok, detail
+    assert "root" in detail
+    assert base64.b64encode(shim.read_bytes()).decode() in sent["body"]
+    assert "pw" not in " ".join(sent["argv"])
+
+
+def test_root_shim_without_a_way_to_ask_says_how(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    host, settings, shim = _root_needs_sudo(monkeypatch, tmp_path, "230f8a1d93ee")
+    monkeypatch.setattr("sys.stdin", SimpleNamespace(isatty=lambda: False))
+    monkeypatch.setattr(sudo, "run", lambda *a, **k: pytest.fail("ran without sudo"))
+    args = build_parser().parse_args(["shim-update", "dgx"])
+    args.stdin_password = []
+    ok, detail = cli._update_shim(host, settings, args, shim, "1e1bfc69aca4")
+    assert not ok
+    assert "--sudo-password-stdin" in detail
+
+
+def test_root_shim_script_installs_from_base64(tmp_path: Path) -> None:
+    """The script itself, run locally with `install` pointed at a temp file."""
+    import base64
+
+    payload = b"#!/bin/sh\necho shim\n" * 50
+    script = cli.ROOT_SHIM_SCRIPT.format(b64=base64.b64encode(payload).decode())
+    script = script.replace("install -o root -g root -m 0755", "cp").replace(
+        "/usr/local/bin/safereach-shim", str(tmp_path / "out")
+    )
+    proc = subprocess.run(["bash", "-s"], input=script, capture_output=True, text=True)
+    assert proc.returncode == 0, proc.stderr
+    assert "ROOT_UPDATED=1" in proc.stdout
+    assert (tmp_path / "out").read_bytes() == payload
