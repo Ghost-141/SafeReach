@@ -13,6 +13,7 @@ plain-mode access is gone, and the password went nowhere but sudo.
 from __future__ import annotations
 
 import os
+import secrets
 import subprocess
 import sys
 import textwrap
@@ -28,7 +29,8 @@ pytestmark = pytest.mark.skipif(
     reason="set SAFEREACH_E2E=1 with Docker available to run the end-to-end suite",
 )
 
-SUDO_PASSWORD = "Pa55-e2e-sudo-7f3c"
+# Made per run: the rig container is thrown away, and no password literal is committed.
+SUDO_PASSWORD = secrets.token_urlsafe(18)
 OPS2_ALIAS = "e2e-ops2"
 
 OTHER_HOST = """\

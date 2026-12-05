@@ -6,6 +6,7 @@ password plumbing is checked at the subprocess boundary, where a leak would happ
 
 from __future__ import annotations
 
+import secrets
 import shutil
 import subprocess
 import sys
@@ -28,6 +29,10 @@ ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExistingLaptopKey me@laptop
 command="/usr/bin/borg serve",restrict ssh-ed25519 AAAAC3NzaBorgKey borg@backup
 """
 
+#: Fake sudo passwords, made per run so no password literal is committed.
+FAKE_PW = secrets.token_urlsafe(12)
+OTHER_PW = secrets.token_urlsafe(12)
+
 
 @pytest.fixture(autouse=True)
 def _no_held_passwords():
@@ -45,19 +50,21 @@ def test_password_goes_on_stdin_never_argv(monkeypatch: pytest.MonkeyPatch) -> N
 
     def fake_run(cmd, **kw):
         seen["cmd"], seen["input"] = cmd, kw["input"]
-        return subprocess.CompletedProcess(cmd, 1, b"", b"bash: hunter2-x: command not found")
+        return subprocess.CompletedProcess(
+            cmd, 1, b"", f"bash: {FAKE_PW}: command not found".encode()
+        )
 
     monkeypatch.setattr(sudo.subprocess, "run", fake_run)
     argv = ["ssh", "-o", "BatchMode=yes", "dgx"]
-    sudo.set_password(argv, "hunter2-x")
+    sudo.set_password(argv, FAKE_PW)
     res = sudo.run(argv, "bash -s", "echo SCRIPT\n")
 
-    assert seen["input"].startswith(b"hunter2-x\n" + sudo.MARK.encode() + b"\n")
+    assert seen["input"].startswith(FAKE_PW.encode() + b"\n" + sudo.MARK.encode() + b"\n")
     assert seen["input"].endswith(b"echo SCRIPT\n")
-    assert "hunter2-x" not in " ".join(seen["cmd"])
+    assert FAKE_PW not in " ".join(seen["cmd"])
     assert "sudo -S -k -p ''" in seen["cmd"][-1]
     # Anything shown to the user is scrubbed, even if the host echoed it.
-    assert "hunter2-x" not in res.stderr and "********" in res.stderr
+    assert FAKE_PW not in res.stderr and "********" in res.stderr
 
 
 def test_without_a_password_it_is_plain_sudo_n(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -110,8 +117,8 @@ def test_password_from_stdin_is_verified_and_held(monkeypatch: pytest.MonkeyPatc
     monkeypatch.setattr(sudo, "passwordless", lambda argv: False)
     checked: list[str] = []
     monkeypatch.setattr(sudo, "verify", lambda argv, pw: checked.append(pw) or True)
-    assert cli._ensure_sudo("dgx", _enroll_args("--sudo-password-stdin"), ["s3cret"])
-    assert checked == ["s3cret"]
+    assert cli._ensure_sudo("dgx", _enroll_args("--sudo-password-stdin"), [OTHER_PW])
+    assert checked == [OTHER_PW]
     assert sudo.has_password([*cli.ssh_command(), "-o", "BatchMode=yes", "dgx"])
 
 
