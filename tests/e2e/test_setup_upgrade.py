@@ -294,20 +294,26 @@ def test_hardened_reenrol_through_a_password_sudo_account(host: rig.Host) -> Non
 OLD_FP = "230f8a1d93ee"  # 0.5.0–0.5.1
 
 
-def test_a_stale_root_shim_is_reported_by_install(host: rig.Host) -> None:
-    # Make the hardened shim report 0.5.0's stamp, as a host the update never reached.
+def _make_stale(host: rig.Host) -> None:
+    """Make the hardened shim report 0.5.0's stamp, as a host an update never reached."""
     host.exec(
         "sed",
         "-i",
         f's/^SHIM_VERSION = "1e1bfc69aca4"/SHIM_VERSION = "{OLD_FP}"/',
         "/usr/local/bin/safereach-shim",
     )
-    code, out = _safereach(host, "install", "cursor", "--launcher", "script")
+    assert OLD_FP in host.exec("grep", "^SHIM_VERSION", "/usr/local/bin/safereach-shim")
+
+
+def test_install_with_no_host_update_only_reports(host: rig.Host) -> None:
+    _make_stale(host)
+    code, out = _safereach(host, "install", "cursor", "--launcher", "script", "--no-host-update")
     assert code == 0, out
     assert "1 host(s) still run an older shim" in out, out
     assert f"{host.alias} ({OLD_FP} (0.5.0–0.5.1))" in out
     assert "safereach doctor --fix" in out
     assert "could not check: other-box" in out
+    assert OLD_FP in host.exec("grep", "^SHIM_VERSION", "/usr/local/bin/safereach-shim")
 
 
 def test_doctor_fix_without_a_way_to_ask_says_how(host: rig.Host) -> None:
@@ -341,11 +347,47 @@ def test_doctor_fix_updates_the_root_shim_with_a_password(host: rig.Host) -> Non
     assert SUDO_PASSWORD not in logs
 
 
+def test_one_install_command_updates_a_stale_host(host: rig.Host) -> None:
+    """The whole upgrade in one command: agents repointed, the stale host updated."""
+    _make_stale(host)
+    code, out = _safereach(
+        host,
+        "install",
+        "cursor",
+        "--launcher",
+        "script",
+        "--via",
+        OPS2_ALIAS,
+        "--sudo-password-stdin",
+        stdin=SUDO_PASSWORD + "\n",
+    )
+    assert code == 0, out
+    assert "Cursor:" in out
+    assert "updating 1 host(s) on an older shim" in out
+    assert "updated to 1e1bfc69aca4 (root), verified with the enrolled key" in out
+    assert SUDO_PASSWORD not in out
+    assert "1e1bfc69aca4" in host.exec("grep", "^SHIM_VERSION", "/usr/local/bin/safereach-shim")
+
+
+def test_install_without_a_way_to_ask_fails_and_says_how(host: rig.Host) -> None:
+    _make_stale(host)
+    code, out = _safereach(host, "install", "cursor", "--launcher", "script", "--via", OPS2_ALIAS)
+    assert code == 1, out
+    assert "--sudo-password-stdin" in out and "safereach doctor --fix" in out
+
+
+def test_install_through_passwordless_sudo_needs_nothing(host: rig.Host) -> None:
+    # The default route for this host is the `ops` account, whose sudo needs no password.
+    code, out = _safereach(host, "install", "cursor", "--launcher", "script")
+    assert code == 0, out
+    assert "updated to 1e1bfc69aca4 (root)" in out
+
+
 def test_install_then_reports_every_reachable_host_current(host: rig.Host) -> None:
     code, out = _safereach(host, "install", "cursor", "--launcher", "script")
     assert code == 0, out
     assert f"up to date: {host.alias}" in out
-    assert "older shim" not in out
+    assert "older shim" not in out and "updating" not in out
 
 
 # --------------------------------------------------------------------------------------

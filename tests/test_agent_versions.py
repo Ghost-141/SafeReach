@@ -25,7 +25,7 @@ def home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     monkeypatch.setattr(ad, "desktop_running", lambda: False)
     monkeypatch.setattr(ad, "server_processes", lambda: [])
     # Never probe the real hosts in ~/.config/safereach from a unit test.
-    monkeypatch.setattr(cli, "_check_hosts_after_install", lambda args: None)
+    monkeypatch.setattr(cli, "_check_hosts_after_install", lambda args: 0)
     return tmp_path
 
 
@@ -223,7 +223,7 @@ def test_enroll_suggests_install_only_when_needed(
 # --------------------------------------------------------------------------------------
 
 
-def _check(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, states) -> None:
+def _check(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, states, *argv: str) -> int:
     path = tmp_path / "hosts.yaml"
     path.write_text("hosts:\n  a:\n    hostname: h\n    user: u\n")
 
@@ -231,12 +231,12 @@ def _check(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, states) -> None:
         return states
 
     monkeypatch.setattr(cli, "_shim_states", fake)
-    cli._check_hosts_after_install(
-        cli.build_parser().parse_args(["--config", str(path), "install"])
+    return cli._check_hosts_after_install(
+        cli.build_parser().parse_args(["--config", str(path), "install", *argv])
     )
 
 
-def test_install_names_hosts_still_on_an_older_shim(
+def test_install_only_reports_with_no_host_update(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture
 ) -> None:
     _check(
@@ -247,6 +247,7 @@ def test_install_names_hosts_still_on_an_older_shim(
             ("web", "current", "x"),
             ("gone", "unreachable", "timed out"),
         ],
+        "--no-host-update",
     )
     err = capsys.readouterr().err
     assert "1 host(s) still run an older shim" in err and "dgx (230f8a1d93ee (0.5.0–0.5.1))" in err
@@ -260,7 +261,7 @@ def test_install_says_when_no_host_needs_an_update(
 ) -> None:
     _check(tmp_path, monkeypatch, [("a", "current", "x"), ("b", "current", "x")])
     err = capsys.readouterr().err
-    assert "no host update needed" in err and "doctor --fix" not in err
+    assert "every host runs shim" in err and "doctor --fix" not in err
 
 
 def test_install_does_not_advise_updating_a_newer_host(
@@ -269,3 +270,51 @@ def test_install_does_not_advise_updating_a_newer_host(
     _check(tmp_path, monkeypatch, [("a", "unknown", "ffffffffffff")])
     err = capsys.readouterr().err
     assert "newer shim than this version on: a" in err and "doctor --fix" not in err
+
+
+def test_install_updates_older_hosts_by_default(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture
+) -> None:
+    monkeypatch.setattr(cli, "_build_shim", lambda: (tmp_path / "shim", "1e1bfc69aca4"))
+    updated: list[str] = []
+
+    def update(host, settings, args, shim, expected):
+        updated.append(host.alias)
+        return True, "updated to 1e1bfc69aca4 (root), verified with the enrolled key"
+
+    monkeypatch.setattr(cli, "_update_shim", update)
+    path = tmp_path / "hosts.yaml"
+    path.write_text(
+        "hosts:\n"
+        + "".join(f"  {a}:\n    hostname: {a}\n    user: u\n" for a in ("old", "new", "cur"))
+    )
+
+    async def fake(settings, expected):
+        return [
+            ("old", "older", "230f8a1d93ee"),
+            ("new", "unknown", "ffffffffffff"),
+            ("cur", "current", "1e1bfc69aca4"),
+        ]
+
+    monkeypatch.setattr(cli, "_shim_states", fake)
+    args = cli.build_parser().parse_args(["--config", str(path), "install"])
+    assert cli._check_hosts_after_install(args) == 0
+    assert updated == ["old"], "only the host that is behind is updated; never a newer one"
+    err = capsys.readouterr().err
+    assert "updating 1 host(s)" in err and "left alone" in err
+    assert "up to date: cur, old" in err
+
+
+def test_a_failed_host_update_fails_install(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture
+) -> None:
+    monkeypatch.setattr(cli, "_build_shim", lambda: (tmp_path / "shim", "1e1bfc69aca4"))
+    monkeypatch.setattr(cli, "_update_shim", lambda *a: (False, "sudo needs a password"))
+    failed = _check(tmp_path, monkeypatch, [("a", "older", "230f8a1d93ee")])
+    assert failed == 1
+    assert "safereach doctor --fix" in capsys.readouterr().err
+
+
+def test_uninstall_never_touches_hosts() -> None:
+    args = cli.build_parser().parse_args(["uninstall", "cursor"])
+    assert args.no_host_check and args.no_host_update

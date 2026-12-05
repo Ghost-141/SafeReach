@@ -250,14 +250,15 @@ Agents are pinned to a version (`uvx safereach@X.Y.Z`), so nothing changes until
 so. The [changelog](CHANGELOG.md) says which of these steps a release needs:
 
 ```bash
-uvx safereach@X.Y.Z install         # repoint every agent at the new version
+uvx safereach@X.Y.Z install         # repoint every agent, update hosts on an older shim (0.5.3+)
 safereach shim-update --all         # when the release changed the allowlist or the shim
 safereach enroll <host> --hardened  # when the release changed root-owned host state
 ```
 
-`install` never changes a host, but from 0.5.3 it ends by checking every host and names
-any still on an older shim, so you know whether `doctor --fix` is needed. Where sudo asks
-for a password, `doctor --fix` asks for it too (or takes `--sudo-password-stdin`).
+From 0.5.3, `install` is the whole upgrade: after repointing the agents it updates every
+host still on an older shim, as `doctor --fix` would, asking for the sudo password where
+one is needed (or `--sudo-password-stdin`). A host on a newer shim is left alone.
+`--no-host-update` only reports. Then restart your agents.
 
 Coming from 0.4.0: `install`, then `safereach doctor --fix` — it updates the shim on
 every stale host, plain or hardened, and checks each one with the enrolled key. Then

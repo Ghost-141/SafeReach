@@ -13,7 +13,7 @@ no `shim-update`, no `doctor --fix`, no re-enrolment. Only the agents move:
 
 ```bash
 # quit Claude Desktop first (⌘Q), or it may write its old config back
-uvx --refresh safereach@0.5.3 install
+uvx --refresh safereach@0.5.3 install   # agents, and any host still on an older shim
 safereach doctor --processes        # then restart any agent it lists as older
 ```
 
@@ -51,12 +51,16 @@ safereach doctor --processes        # then restart any agent it lists as older
   from `~/.claude.json` instead of being skipped. `doctor --processes` lists running
   safereach servers and flags older ones to restart. `doctor` also no longer crashes on a
   host entry with no `key:`.
-- **`install` says which hosts are still on an older shim.** It changes nothing on a
-  host, so after a release that changes the shim every host kept the old one and was
-  refused — which looked like the update never reached the servers. `install` now ends
-  with a read-only check of every host (`--no-host-check` skips it): the hosts that are
-  behind are named, with `safereach doctor --fix` to update them; when none are, it says
-  no host update is needed.
+- **One command upgrades everything: `install` now updates hosts that are behind.** It
+  used to change nothing on a host, so after a release that changed the shim every host
+  kept the old one and was refused — which looked like the update never reached the
+  servers. After registering the agents, `install` checks every host and updates each
+  one on a known older shim exactly as `doctor --fix` does: asking for a sudo password
+  where needed (or `--sudo-password-stdin`), and proving the update with the enrolled
+  key. A host on a newer shim is never touched, and an unreachable one is listed.
+  `install` exits non-zero if a host that needed an update did not get one.
+  `--no-host-update` only reports; `--no-host-check` leaves the hosts alone. **This is
+  a change of default: `install` now writes to your servers.**
 - **`doctor --fix` and `shim-update` update a root-owned shim when sudo wants a
   password.** They used `sudo -n` only, so a hardened host whose admin's sudo asks for a
   password stayed on the old shim. They now ask for it (or read
@@ -76,7 +80,7 @@ safereach doctor --processes        # then restart any agent it lists as older
 
 Checked end to end on the test rig (`tests/e2e/test_setup_upgrade.py`): the 0.5.2 rollout
 path, including a second admin whose sudo wants a password (enrolment, and a stale
-root-owned shim reported by `install` then updated by `doctor --fix`), with the password
+root-owned shim updated by a single `install`, and by `doctor --fix`), with the password
 checked absent from the host's journal and auth log.
 
 ## 0.5.2 — searching rotated logs

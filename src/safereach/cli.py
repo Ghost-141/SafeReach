@@ -94,6 +94,14 @@ def cmd_init(args: argparse.Namespace) -> int:
 
 
 def cmd_install(args: argparse.Namespace) -> int:
+    _read_stdin_password(args)
+    try:
+        return _cmd_install(args)
+    finally:
+        sudo.forget_all()
+
+
+def _cmd_install(args: argparse.Namespace) -> int:
     detected = ad.detect_all()
 
     if args.list:
@@ -169,7 +177,7 @@ def cmd_install(args: argparse.Namespace) -> int:
     if restart:
         say(f"\nRestart {', '.join(restart)} to pick up the change.")
     if not args.remove and not args.no_host_check:
-        _check_hosts_after_install(args)
+        failures += _check_hosts_after_install(args)
     if not args.remove:
         older = sorted(
             {v for _pid, v, _cmd in ad.server_processes() if v not in ("?", __version__)}
@@ -201,27 +209,31 @@ async def _shim_states(settings: Settings, expected: str) -> list[tuple[str, str
         await pool.close()
 
 
-def _check_hosts_after_install(args: argparse.Namespace) -> None:
-    """After repointing the agents, say which hosts this version will refuse.
+def _check_hosts_after_install(args: argparse.Namespace) -> int:
+    """After repointing the agents, bring every host that is behind onto this shim.
 
-    `install` changes nothing on a host. When a release changes the shim, every host
-    stays on the old one until `doctor --fix` runs, and the agent refuses them all —
-    which looked like "the update did not reach the servers". Read-only: one probe per
-    host with the enrolled key.
+    `install` used to change nothing on a host, so after a release that changed the
+    shim every host kept the old one and the agent refused them all — which looked like
+    "the update did not reach the servers". Now one command does both: hosts on a known
+    OLDER shim are updated exactly as `doctor --fix` would (asking for a sudo password
+    where needed, proved with the enrolled key). A host on a newer shim is never touched.
+    `--no-host-update` only reports; `--no-host-check` skips all of it.
+
+    Returns the number of hosts that needed an update and did not get one.
     """
     try:
         settings = load_settings(args.config)
     except (FileNotFoundError, ValueError):
-        return
+        return 0
     if not settings.hosts:
-        return
+        return 0
     expected = fingerprint(load_command_spec())
     say(f"\nChecking {len(settings.hosts)} host(s) against this version's shim {expected}…")
     try:
         states = asyncio.run(_shim_states(settings, expected))
     except Exception as exc:  # noqa: BLE001 - a check, never a reason to fail install
         say(f"{WARN} could not check the hosts: {exc}")
-        return
+        return 0
     by: dict[str, list[str]] = {}
     for alias, state, detail in states:
         label = alias
@@ -230,25 +242,45 @@ def _check_hosts_after_install(args: argparse.Namespace) -> None:
         elif state == "unreachable":
             label = f"{alias}: {detail}"
         by.setdefault(state, []).append(label)
-    if by.get("older"):
+
+    failed = 0
+    older = [alias for alias, state, _ in states if state == "older"]
+    if older and args.no_host_update:
         say(
-            f"{WARN} {len(by['older'])} host(s) still run an older shim, and this version "
+            f"{WARN} {len(older)} host(s) still run an older shim, and this version "
             f"refuses them until they are updated: {', '.join(by['older'])}"
         )
         say("   Update them now:  safereach doctor --fix")
+    elif older:
+        say(f"   updating {len(older)} host(s) on an older shim: {', '.join(by['older'])}")
+        try:
+            shim_path, built = _build_shim()
+        except RuntimeError as exc:
+            say(f"{BAD} could not build the shim: {exc}")
+            return len(older)
+        for alias in older:
+            ok, detail = _update_shim(settings.hosts[alias], settings, args, shim_path, built)
+            say(f"{OK if ok else BAD} {alias}: {detail}")
+            if ok:
+                by.setdefault("current", []).append(alias)
+            else:
+                failed += 1
+        if failed:
+            say("   Retry the ones that failed with:  safereach doctor --fix")
     if by.get("unknown"):
         say(
-            f"{WARN} newer shim than this version on: {', '.join(by['unknown'])} — "
-            "install a newer safereach rather than updating those hosts"
+            f"{WARN} newer shim than this version on: {', '.join(by['unknown'])} — left "
+            "alone; install a newer safereach instead"
         )
     if by.get("none"):
         say(f"{WARN} no shim answered on: {', '.join(by['none'])} — run `safereach doctor`")
     if by.get("unreachable"):
         say(f"   could not check: {'; '.join(by['unreachable'])}")
     if by.get("current") and len(by["current"]) == len(states):
-        say(f"{OK} every host already runs shim {expected}; no host update needed")
+        say(f"{OK} every host runs shim {expected}")
     elif by.get("current"):
         say(f"{OK} up to date: {', '.join(by['current'])}")
+    return failed
 
 
 # --------------------------------------------------------------------------------------
@@ -3381,7 +3413,7 @@ setting up servers
   shim-build                    write the remote validator to a file, no deploy
 
 connecting agents
-  install                       register this server with your AI agents
+  install                       register with your agents, then update stale hosts
   uninstall                     remove that registration
 
 checking and debugging
@@ -3402,7 +3434,7 @@ launch it; you rarely need to run it that way yourself.
 #: prose that wants editing, and the call sites are already dense with arguments.
 SUBCOMMAND_DESCRIPTIONS = {
     "init": "Write a starter hosts.yaml you can edit by hand.\n\nMost people do not need this — `enroll` writes the file for you.",
-    "install": "Register safereach with your AI agents.\n\nDetects Claude Code, Claude Desktop, Codex, Cursor, Windsurf, VS Code, Zed\nand Gemini CLI, and merges into each config without disturbing any other MCP\nservers you have. Safe to re-run.",
+    "install": "Register safereach with your AI agents.\n\nDetects Claude Code, Claude Desktop, Codex, Cursor, Windsurf, VS Code, Zed\nand Gemini CLI, and merges into each config without disturbing any other MCP\nservers you have. Safe to re-run.\n\nThen checks every host in hosts.yaml and updates any still on an older shim,\nas `doctor --fix` would (asking for a sudo password where needed). A host on a\nnewer shim is never touched. --no-host-update only reports; --no-host-check\nleaves the hosts alone.",
     "uninstall": "Remove safereach's registration from your agents.\n\nRemoves only safereach's own entry; other MCP servers are untouched.",
     "enroll": "Set up hosts over the SSH access you already have. No sudo needed.\n\nGenerates a dedicated keypair, installs the remote validator, and pins the key\nto a forced command so it can invoke nothing else. Your existing\nauthorized_keys entries are left alone.\n\nAdd --hardened to also create an unprivileged account with read-only Docker\naccess (needs sudo on the target, once).",
     "discover": "Show which servers in ~/.ssh/config you can reach with your existing keys.\n\nRead-only: changes nothing locally or remotely. Useful before `enroll`.",
@@ -3433,7 +3465,7 @@ COMMAND_GROUPS: list[tuple[str, list[tuple[str, str]]]] = [
     (
         "Connecting agents",
         [
-            ("install", "register this server with your AI agents"),
+            ("install", "register with your agents, then update stale hosts"),
             ("uninstall", "remove that registration"),
         ],
     ),
@@ -3547,11 +3579,30 @@ def build_parser() -> argparse.ArgumentParser:
         help="register `uvx safereach` without a version pin (not recommended)",
     )
     p.add_argument(
+        "--no-host-update",
+        action="store_true",
+        help="only report hosts still on an older shim; do not update them",
+    )
+    p.add_argument(
         "--no-host-check",
         action="store_true",
-        help="skip checking which hosts still run an older shim (read-only probe)",
+        help="leave the hosts alone entirely: no check, no update",
     )
-    p.set_defaults(func=cmd_install, remove=False)
+    p.add_argument(
+        "--via", metavar="SSH_ALIAS", help="host update: ssh_config alias with admin access"
+    )
+    p.add_argument(
+        "--admin-user",
+        default=os.environ.get("USER", "root"),
+        help="host update: account used as admin@hostname when no alias resolves to the host",
+    )
+    p.add_argument(
+        "--sudo-password-stdin",
+        action="store_true",
+        help="host update: a root-owned shim behind a sudo that needs a password; read it "
+        "from the first line of stdin instead of prompting",
+    )
+    p.set_defaults(func=cmd_install, remove=False, force=False)
 
     p = sub.add_parser("uninstall", help="remove this server's registration")
     p.add_argument("agents", nargs="*")
@@ -3559,7 +3610,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--list", action="store_true")
     p.add_argument("--launcher", choices=["auto", "uvx", "script"], default="auto")
     p.add_argument("--unpinned", action="store_true")
-    p.set_defaults(func=cmd_install, remove=True, no_host_check=True)
+    p.set_defaults(func=cmd_install, remove=True, no_host_check=True, no_host_update=True)
 
     p = sub.add_parser(
         "enroll",
