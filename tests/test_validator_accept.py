@@ -8,6 +8,7 @@ second `--silent` when `-s` was already present).
 
 from __future__ import annotations
 
+import json
 import shlex
 
 import pytest
@@ -105,3 +106,87 @@ def test_spec_summary_is_actionable(spec: dict) -> None:
 
     narrowed = spec_summary(spec, allow=["df"])
     assert set(narrowed) == {"df"}
+
+
+# --- 0.5.4: `@` in file paths, and an empty grep pattern ------------------------------
+#
+# Seen in the audit log: agents refused `stat`/`ls` on npm scoped packages under
+# /opt/<app>/node_modules/@scope/…, and `grep -c "" FILE` (a line count) refused because
+# the pattern had to be one character or more.
+
+SCOPED = "/opt/synapse/node_modules/@librechat/agents"
+#: A host that registered an application log directory holding an `@`.
+AT_LOG_DIR = "/opt/app/@scope/logs/"
+
+
+@pytest.mark.parametrize(
+    ("command", "expected"),
+    [
+        (f"ls -la {SCOPED}", ["ls", "-l", "-a", SCOPED]),
+        (f"stat {SCOPED}/package.json", ["stat", f"{SCOPED}/package.json"]),
+        (
+            f"stat -c '%s %y' {SCOPED}/dist/index.js",
+            ["stat", "-c", "%s %y", f"{SCOPED}/dist/index.js"],
+        ),
+        (f"du -sh {SCOPED}", ["du", "-s", "-h", SCOPED]),
+        (f"df -h {SCOPED}", ["df", "-h", SCOPED]),
+        ("tail -n 50 /var/log/app@2/out.log", ["tail", "-n", "50", "/var/log/app@2/out.log"]),
+        ("head -n 5 /var/log/user@1000.log", ["head", "-n", "5", "/var/log/user@1000.log"]),
+        (
+            "grep -c error /var/log/app@2/out.log",
+            ["grep", "-c", "error", "/var/log/app@2/out.log"],
+        ),
+        (
+            "zgrep -c error /var/log/app@2/out.log.1.gz",
+            ["zgrep", "-c", "error", "/var/log/app@2/out.log.1.gz"],
+        ),
+        # an `@` anywhere after the leading slash, including at the start of a segment
+        ("ls /var/log/@x", ["ls", "/var/log/@x"]),
+    ],
+)
+def test_at_sign_in_paths(command: str, expected: list[str], spec: dict, ctx: dict) -> None:
+    result = validate(command, spec, ctx=ctx)
+    assert result.argv == expected
+    assert validate(render(result.argv), spec, ctx=ctx).argv == expected
+
+
+def test_at_sign_in_a_registered_log_directory(spec: dict, ctx: dict) -> None:
+    """extra_path_prefixes_from still applies to paths with `@` in them."""
+    host_ctx = {**ctx, "log_path_prefixes": [AT_LOG_DIR]}
+    for cmd in ("tail", "grep x", "zgrep x"):
+        path = AT_LOG_DIR + ("app.log.gz" if cmd.startswith("zgrep") else "app.log")
+        assert validate(f"{cmd} {path}", spec, ctx=host_ctx).argv[-1] == path
+
+
+@pytest.mark.parametrize(
+    ("command", "expected"),
+    [
+        ('grep -c "" /var/log/syslog', ["grep", "-c", "", "/var/log/syslog"]),
+        ("grep -c '' /var/log/syslog", ["grep", "-c", "", "/var/log/syslog"]),
+        (
+            'grep -c "" /var/log/syslog /var/log/auth.log',
+            ["grep", "-c", "", "/var/log/syslog", "/var/log/auth.log"],
+        ),
+        ('zgrep -c "" /var/log/syslog.2.gz', ["zgrep", "-c", "", "/var/log/syslog.2.gz"]),
+    ],
+)
+def test_empty_grep_pattern_counts_lines(
+    command: str, expected: list[str], spec: dict, ctx: dict
+) -> None:
+    result = validate(command, spec, ctx=ctx)
+    assert result.argv == expected
+    # The empty element survives the client's rendering (plain hosts) and the shim's
+    # JSON wire format (`@run [...]`) as one argv element, not as nothing.
+    assert render(result.argv) == command.replace('""', "''")
+    assert validate(render(result.argv), spec, ctx=ctx).argv == expected
+    assert json.loads(json.dumps(result.argv)) == expected
+
+
+def test_empty_pattern_is_only_the_pattern(spec: dict, ctx: dict) -> None:
+    """Only the first positional may be empty; an empty FILE argument is still refused."""
+    with pytest.raises(Rejected):
+        validate('grep -c x ""', spec, ctx=ctx)
+    with pytest.raises(Rejected):
+        validate('zgrep -c x ""', spec, ctx=ctx)
+    with pytest.raises(Rejected):
+        validate('tail -n 5 ""', spec, ctx=ctx)

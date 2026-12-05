@@ -428,6 +428,45 @@ def test_production_flag_refuses_client_only_hosts(
 
 
 # --------------------------------------------------------------------------------------
+# 0.5.4: `@` in paths, and an empty grep pattern, through the real shim
+# --------------------------------------------------------------------------------------
+
+
+def test_at_paths_and_empty_grep_pattern_run_on_the_host(
+    host: rig.Host, enrolled: dict[str, str]
+) -> None:
+    host.exec(
+        "sh",
+        "-c",
+        "mkdir -p '/var/log/sr@e2e' /opt/app/node_modules/@scope/pkg && "
+        "printf 'a\\nb\\nc\\n' > '/var/log/sr@e2e/app.log' && "
+        "printf 'a\\nb\\n' | gzip > '/var/log/sr@e2e/app.log.1.gz' && "
+        "echo '{}' > /opt/app/node_modules/@scope/pkg/package.json && "
+        "chmod -R a+rX '/var/log/sr@e2e' /opt/app",
+    )
+    # The empty pattern crosses the `@run` JSON wire as one argv element and grep sees it
+    # as the pattern: three lines counted, not "no pattern given" or a file named ''.
+    proc = _run(host, enrolled, 'grep -c "" /var/log/sr@e2e/app.log')
+    assert proc.returncode == 0, proc.stderr
+    assert proc.stdout.strip() == "3"
+    proc = _run(host, enrolled, 'zgrep -c "" /var/log/sr@e2e/app.log.1.gz')
+    assert proc.returncode == 0, proc.stderr
+    assert proc.stdout.strip() == "2"
+
+    proc = _run(host, enrolled, "ls /opt/app/node_modules/@scope")
+    assert proc.returncode == 0, proc.stderr
+    assert proc.stdout.split() == ["pkg"]
+    proc = _run(host, enrolled, "stat -c %s /opt/app/node_modules/@scope/pkg/package.json")
+    assert proc.returncode == 0, proc.stderr
+    assert proc.stdout.strip() == "3"
+
+    # grep still does not read under /opt, empty pattern or not.
+    proc = _run(host, enrolled, 'grep -c "" /opt/app/node_modules/@scope/pkg/package.json')
+    assert proc.returncode == 92
+    assert "outside the permitted locations" in proc.stderr
+
+
+# --------------------------------------------------------------------------------------
 # Last: take the host out again, and prove nothing is left. Module-scoped fixtures mean
 # this must be the final test in the file.
 # --------------------------------------------------------------------------------------

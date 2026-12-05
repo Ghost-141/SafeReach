@@ -29,9 +29,14 @@ def test_this_release_is_listed_with_its_fingerprint() -> None:
     )
 
 
-def test_fingerprint_unchanged_from_0_5_2() -> None:
-    """0.5.3 must not move the fingerprint: hosts stay as they are, no doctor --fix."""
-    assert CURRENT == KNOWN_FINGERPRINTS["0.5.2"] == "1e1bfc69aca4"
+def test_fingerprint_pinned_for_0_5_4() -> None:
+    """0.5.4 widens the allowlist (`@` in paths, empty grep pattern): a new shim.
+
+    Pinned so a spec edit that moves the fingerprint again is a deliberate release step,
+    not a surprise every host discovers by being refused. 0.5.2–0.5.3 keep theirs.
+    """
+    assert CURRENT == KNOWN_FINGERPRINTS["0.5.4"] == "26ae903f0aab"
+    assert KNOWN_FINGERPRINTS["0.5.2"] == KNOWN_FINGERPRINTS["0.5.3"] == "1e1bfc69aca4"
 
 
 def test_classify() -> None:

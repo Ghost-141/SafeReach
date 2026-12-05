@@ -122,7 +122,7 @@ df:
     "-i": { alias: "--inodes", value: none }
     "-T": { alias: "--print-type", value: none }
     "-l": { alias: "--local", value: none }
-  positionals: { max: 4, pattern: '/[A-Za-z0-9._/\-]{0,255}|/' }
+  positionals: { max: 4, pattern: '/[A-Za-z0-9._/@\-]{0,255}|/' }
 
 du:
   description: Directory space usage
@@ -133,7 +133,7 @@ du:
     "-d": { alias: "--max-depth", value: { type: int, min: 0, max: 3 } }
   positionals:
     max: 3
-    pattern: '/[A-Za-z0-9._/\-]{1,255}'
+    pattern: '/[A-Za-z0-9._/@\-]{1,255}'
     # No /home: directory names under a home directory are not diagnostics, and a deep
     # `du` over every home is an IO storm on a production box for nothing.
     path_prefixes: ["/var/", "/tmp/", "/opt/", "/srv/"]
@@ -254,7 +254,7 @@ tail:
     "-v": { alias: "--verbose", value: none }
   positionals:
     max: 3
-    pattern: '/[A-Za-z0-9._/\-]{1,200}'
+    pattern: '/[A-Za-z0-9._/@\-]{1,200}'
     path_prefixes: ["/var/log/"]
     extra_path_prefixes_from: log_path_prefixes
   deny_flags:
@@ -269,7 +269,7 @@ head:
     "-q": { alias: "--quiet", value: none }
   positionals:
     max: 3
-    pattern: '/[A-Za-z0-9._/\-]{1,200}'
+    pattern: '/[A-Za-z0-9._/@\-]{1,200}'
     path_prefixes: ["/var/log/"]
     extra_path_prefixes_from: log_path_prefixes
 
@@ -296,15 +296,17 @@ grep:
     # flat rule loose enough for the pattern would also permit `grep root /etc/shadow`.
     # The pattern is handed to grep as one argv element with no shell anywhere, so it
     # may use the whole regex alphabet: `grep -E "timeout|ECONNRESET" …`, `"error$"`.
+    # It may also be empty: `grep -c "" FILE` is how a line count is asked for, and an
+    # empty pattern matches every line of a file the path rules already let it read.
     #
     # Up to 32 files: an app that rotates daily into error-/debug- pairs has two files a
     # day, and a search over "the last two weeks" has to be one call. Every file is still
     # held to the path rules below.
     max: 33
     specs:
-      - { pattern: '.{1,200}' }
+      - { pattern: '.{0,200}' }
     rest:
-      pattern: '/[A-Za-z0-9._/\-]{1,200}'
+      pattern: '/[A-Za-z0-9._/@\-]{1,200}'
       path_prefixes: ["/var/log/"]
       extra_path_prefixes_from: log_path_prefixes
   deny_flags:
@@ -317,7 +319,10 @@ zgrep:
   description: Search rotated, gzip-compressed log files (*.gz) in the permitted log locations
   # zgrep is grep over `gzip -cdfq`. It is a shell script, which is why the file argument
   # alphabet stays the narrow one below: the historical zgrep bug (CVE-2022-1271) needed
-  # a newline or quote in a FILE NAME, and neither can get past this pattern.
+  # a newline or quote in a FILE NAME, and neither can get past this pattern. `@` (npm
+  # scoped packages: /opt/app/node_modules/@scope/…) is inert to it: not special to sh
+  # inside double quotes nor to the sed it builds file-name prefixes with — checked
+  # against zgrep from gzip 1.10 and 1.12, `-c`, `-l` and `-n`.
   flags:
     "-i": { alias: "--ignore-case", value: none }
     "-n": { alias: "--line-number", value: none }
@@ -333,9 +338,9 @@ zgrep:
   positionals:
     max: 33
     specs:
-      - { pattern: '.{1,200}' }
+      - { pattern: '.{0,200}' }
     rest:
-      pattern: '/[A-Za-z0-9._/\-]{1,200}'
+      pattern: '/[A-Za-z0-9._/@\-]{1,200}'
       path_prefixes: ["/var/log/"]
       extra_path_prefixes_from: log_path_prefixes
   deny_flags:
@@ -350,7 +355,7 @@ stat:
     "-L": { alias: "--dereference", value: none }
   positionals:
     max: 4
-    pattern: '/[A-Za-z0-9._/\-]{1,200}'
+    pattern: '/[A-Za-z0-9._/@\-]{1,200}'
     path_prefixes: ["/var/log/", "/etc/systemd/", "/opt/", "/srv/", "/var/lib/"]
     extra_path_prefixes_from: log_path_prefixes
 
@@ -365,7 +370,7 @@ ls:
     "-S": { value: none }
   positionals:
     max: 2
-    pattern: '/[A-Za-z0-9._/\-]{1,200}'
+    pattern: '/[A-Za-z0-9._/@\-]{1,200}'
     path_prefixes: ["/var/log/", "/etc/systemd/", "/opt/", "/srv/", "/var/lib/"]
     extra_path_prefixes_from: log_path_prefixes
 
