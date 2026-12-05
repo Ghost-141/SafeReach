@@ -104,3 +104,65 @@ def test_no_attack_ever_produces_executable_output(command: str, spec: dict, ctx
     except Rejected:
         return
     assert shlex.split(render(result.argv)) == result.argv
+
+
+# --- 0.5.4: `@` in paths and the empty grep pattern open nothing else ------------------
+
+AT_AND_EMPTY_ATTACKS = [
+    # `@` widens the file-name alphabet only: traversal and prefixes hold.
+    "stat /opt/@../../etc/shadow",
+    "ls /opt/node_modules/@x/../../../etc",
+    "tail -n 5 /var/log/@/../../etc/shadow",
+    "grep x /var/log/@x/../../../etc/shadow",
+    "zgrep x /var/log/@x/../../../etc/shadow.gz",
+    "du -sh /home/@deploy",
+    "ls /etc/@x",
+    "stat /root/@x",
+    # a path must still start with '/', so `@file` cannot appear as one
+    "ls @/etc/passwd",
+    "stat @/etc/shadow",
+    "grep x @/etc/shadow",
+    "tail -n 5 @/var/log/syslog",
+    # the protected-path list still sees through an `@` file name
+    "ls /etc/safereach/@x",
+    "stat /proc/1/@x",
+    # grep and zgrep read logs, not application code, with or without a pattern
+    'grep "" /opt/synapse/node_modules/@librechat/agents/dist/index.js',
+    'grep -c "" /opt/synapse/.env',
+    'grep -r "" /opt/',
+    'zgrep "" /etc/shadow.gz',
+    'grep "" /etc/shadow',
+    # an empty FILE argument is not a pattern
+    'grep x ""',
+    'zgrep x ""',
+    # `-f` (pattern list from a file) stays denied whatever the pattern is
+    'grep -f /etc/shadow "" /var/log/syslog',
+]
+
+
+@pytest.mark.parametrize("command", AT_AND_EMPTY_ATTACKS)
+def test_at_and_empty_pattern_attacks_rejected(command: str, spec: dict, ctx: dict) -> None:
+    try:
+        result = validate(command, spec, ctx=ctx)
+    except Rejected:
+        return
+    pytest.fail(f"{command!r} was ACCEPTED and would have run as {render(result.argv)!r}")
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        # positional (the URL slot) and a flag value: curl reads `@file` as file contents
+        "curl @/etc/passwd",
+        "curl -H 'X-A: b' @/etc/passwd",
+    ],
+)
+def test_curl_still_refuses_values_starting_with_at(command: str, spec: dict, ctx: dict) -> None:
+    """`@` in paths is for file names; curl's `@file` (read a local file) stays refused."""
+    with pytest.raises(Rejected, match="'@'"):
+        validate(command, spec, ctx=ctx)
+
+
+def test_curl_header_value_cannot_carry_at(spec: dict, ctx: dict) -> None:
+    with pytest.raises(Rejected):
+        validate("curl -H 'X-A: @/etc/passwd' http://localhost/", spec, ctx=ctx)

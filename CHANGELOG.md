@@ -4,6 +4,41 @@ All notable changes, newest first. Versions are PyPI releases; each is tagged `v
 Every entry says what a user has to do on upgrade, because a shim fingerprint change
 refuses every host until `safereach shim-update --all` runs.
 
+## 0.5.4 — `@` in paths, and `grep -c ""`
+
+Two harmless commands agents kept being refused, seen in the audit log. The shim
+fingerprint **changes** (`1e1bfc69aca4` → `26ae903f0aab`) because the allowlist changed,
+so **every host needs the new shim**. Until it has it, the host is refused with a message
+naming both fingerprints. One command updates the agents and every host on an older shim:
+
+```bash
+# quit Claude Desktop first (⌘Q), or it may write its old config back
+uvx --refresh safereach@0.5.4 install   # agents, then every host still on 1e1bfc69aca4
+safereach doctor --processes        # then restart any agent it lists as older
+```
+
+`install` asks for the sudo password where a hardened host needs one
+(`--sudo-password-stdin` for scripts); `--no-host-update` only reports which hosts are behind.
+
+- **`@` is allowed in file paths** for `ls`, `stat`, `du`, `df`, `tail`, `head`, `grep`
+  and `zgrep`. npm scoped packages live in `node_modules/@scope/…`, so
+  `stat /opt/synapse/node_modules/@librechat/agents/package.json` was refused with
+  "argument … is not permitted here". Nothing else about paths changes: each command
+  keeps its own permitted locations, `..` is still refused before the location check, the
+  protected-path list still applies, and a path must still start with `/`. `zgrep` (a
+  shell script) was checked with `@` in directory and file names under gzip 1.10 and
+  1.12: it treats `@` as an ordinary character. curl still refuses any value that starts
+  with `@` (curl reads `@file` as the contents of a local file).
+- **`grep` and `zgrep` accept an empty pattern**, so `grep -c "" /var/log/x.log` counts
+  lines. It matches every line of a file the path rules already allow, which `grep .`
+  could already do. The empty argument reaches grep on the host as one argument, through
+  both the shim's JSON wire format and the quoted command line a plain host gets. Only the
+  pattern may be empty; an empty file argument is still refused.
+- **`grep` still cannot read application code.** `grep` and `zgrep` are limited to
+  `/var/log/` and the host's registered log directories, by design, so
+  `grep -r "" /opt/synapse/node_modules/@librechat/…` stays refused. Only `ls` and `stat`
+  (names, sizes and dates, never contents) and `du` reach `/opt`.
+
 ## 0.5.3 — safer setup and upgrades
 
 Fixes from rolling out 0.5.2, where the tool did the wrong thing without saying so or gave
