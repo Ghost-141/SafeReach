@@ -78,6 +78,19 @@ safereach doctor --processes        # then restart any agent it lists as older
   (from `-maxdepth 3`) and ignored the rest; now anything that is not an item number
   changes nothing and is named, with a hint when the line looks like a command.
 
+- **A leftover `/etc/safereach/config.json` no longer silently disables a plain
+  host.** The shim reads that file before the plain-mode
+  `~/.config/safereach-shim/config.json`, so a host enrolled plain after an earlier
+  hardened attempt ignored its own policy: every log source was "not a log source on
+  this host" (found live: 28 of 28 on one host), or, when the file was root:diag 0640,
+  every command failed "cannot read … Permission denied". Plain `enroll` now refuses on
+  such a host before touching it and names both ways out (`--hardened`, or remove the
+  leftover). `doctor` reads one log source per host and fails a host whose policy does
+  not know it, `logs --check` explains the cause and exits 1, and an agent's
+  `read_logs` refusal says the lists are out of step instead of leaving it to guess.
+- **`logs --check` no longer reports a missing container as `ok`.** "Error response
+  from daemon: No such container" is a failure now.
+
 Checked end to end on the test rig (`tests/e2e/test_setup_upgrade.py`): the 0.5.2 rollout
 path, including a second admin whose sudo wants a password (enrolment, and a stale
 root-owned shim updated by a single `install`, and by `doctor --fix`), with the password

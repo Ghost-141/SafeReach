@@ -1075,6 +1075,29 @@ def _enroll_log_paths(
     return out
 
 
+#: Asked before a plain enrolment: the account's HOME, and whether a root policy exists.
+HOME_PROBE = 'echo "$HOME"; if [ -e /etc/safereach/config.json ]; then echo ROOT_POLICY; fi'
+ROOT_POLICY_MARK = "ROOT_POLICY"
+
+
+def root_policy_shadow_message(alias: str) -> str:
+    """Why a plain enrolment cannot work on a host that has /etc/safereach/config.json.
+
+    The shim reads /etc/safereach/config.json FIRST and only falls back to the account's
+    own ~/.config/safereach-shim/config.json when it is absent. A leftover root policy
+    (an earlier --hardened enrolment or `provision`) therefore silently replaces the one
+    a plain enrolment writes: every log source is "not a log source on this host", or,
+    when it is root:diag 0640, every command fails "cannot read ... Permission denied".
+    """
+    return (
+        f"{BAD} {alias}: /etc/safereach/config.json exists on this host, and the shim reads it "
+        "before the policy a plain enrolment writes, so this host's log sources and allowlist "
+        "would be ignored. Either enrol it hardened, which uses that file: "
+        f"`safereach enroll {alias} --hardened`; or, if nothing on this host uses hardened "
+        f"mode any more, remove the leftover first: `ssh {alias} sudo rm /etc/safereach/config.json`"
+    )
+
+
 def _enroll_one(
     alias: str,
     shim: Path,
@@ -1099,7 +1122,7 @@ def _enroll_one(
     # $HOME is not expanded inside command=, so the absolute path has to be resolved on
     # the host before the entry is written. One extra round trip, no guessing.
     probe = subprocess.run(
-        [*ssh_command(), "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", alias, "echo $HOME"],
+        [*ssh_command(), "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", alias, HOME_PROBE],
         capture_output=True,
         text=True,
         check=False,
@@ -1107,7 +1130,11 @@ def _enroll_one(
     if probe.returncode != 0:
         say(f"{BAD} {alias}: cannot connect ({(probe.stderr or '').strip().splitlines()[-1:]})")
         return None
-    remote_home = probe.stdout.strip()
+    probe_lines = probe.stdout.strip().splitlines()
+    if ROOT_POLICY_MARK in probe_lines:
+        say(root_policy_shadow_message(alias))
+        return None
+    remote_home = (probe_lines or [""])[0].strip()
     if not remote_home.startswith("/"):
         say(f"{BAD} {alias}: could not determine remote HOME")
         return None
@@ -2128,6 +2155,23 @@ def _fix_stale(
     return [fixed.get(alias, (m, alias, d)) for m, alias, d in rows]
 
 
+async def _unknown_source(pool: SSHPool, host: HostConfig) -> str | None:
+    """The first hosts.yaml log source the host's own policy does not have, if one is found.
+
+    One read through the enrolled key. The agent is shown hosts.yaml's list, so a host
+    answering "not a log source" for it fails every read_logs while doctor said "ok".
+    """
+    if not host.log_sources:
+        return None
+    name = sorted(host.log_sources)[0]
+    wire = "@logs " + json.dumps({"source": name, "lines": 1})
+    try:
+        res = await pool.run(host, wire, log_output=True)
+    except SSHError:
+        return None
+    return name if NOT_A_SOURCE in (res.stderr + res.stdout) else None
+
+
 async def _probe_hosts(settings: Settings, expected: str) -> list[tuple[str, str, str]]:
     pool = SSHPool(settings.defaults)
     rows: list[tuple[str, str, str]] = []
@@ -2163,6 +2207,16 @@ async def _probe_hosts(settings: Settings, expected: str) -> list[tuple[str, str
                     host.alias,
                     f"shim {fingerprints.describe(version)} != expected {expected} — run "
                     f"`doctor --fix` or `shim-update {host.alias}`",
+                )
+            unknown = await _unknown_source(pool, host)
+            if unknown:
+                return (
+                    BAD,
+                    host.alias,
+                    f"shim {version}, but the host does not know log source {unknown!r} that "
+                    "hosts.yaml lists — it is reading a different policy (often a leftover "
+                    "/etc/safereach/config.json, read before the plain-mode one). See "
+                    f"`safereach logs {host.alias} --check`",
                 )
             return (OK, host.alias, f"reachable, shim {version}")
 
@@ -2807,6 +2861,45 @@ def _scan_sources(
     return {c.name: c.spec for c in candidates if c.selected}
 
 
+#: What the shim says when a source named in hosts.yaml is not in the host's own policy.
+NOT_A_SOURCE = "is not a log source on this host"
+
+
+def _source_row(name: str, code: int, stdout: str, stderr: str) -> tuple[str, str, str]:
+    """One `logs --check` row from the shim's answer to ``@logs``."""
+    first = (stderr.strip().splitlines() or [""])[0]
+    out = stdout.strip()
+    if code not in (0, 1):
+        return BAD, name, first[-160:] or f"exit {code}"
+    # `docker logs` for a container that is gone prints the daemon's error and exits 1;
+    # 0.5.2 printed that as "ok".
+    for line in (out + "\n" + stderr).splitlines():
+        if line.startswith("Error response from daemon:") or line.startswith("Error: No such"):
+            return BAD, name, line.strip()[:160]
+    if not out:
+        return WARN, name, "readable, but empty"
+    return OK, name, out.splitlines()[-1][:100]
+
+
+def policy_drift_hint(alias: str, rejected: int, total: int) -> str:
+    """Why sources hosts.yaml lists are unknown to the host, and what to run."""
+    head = (
+        f"{WARN} {alias}: {rejected} of {total} log source(s) in hosts.yaml are unknown to the host"
+    )
+    if rejected < total:
+        return (
+            f"{head}: they were added to hosts.yaml without updating the host. "
+            f"Re-add them with `safereach logs add {alias} NAME=SPEC`, or re-enrol."
+        )
+    return (
+        f"{head}: it is reading a different policy from the one enrolment wrote — usually a "
+        "leftover /etc/safereach/config.json, which the shim reads before the plain-mode "
+        f"~/.config/safereach-shim/config.json. Enrol it hardened: `safereach enroll {alias} "
+        "--hardened`; or, if nothing on it uses hardened mode, remove the leftover "
+        f"(`ssh {alias} sudo rm /etc/safereach/config.json`) and run `safereach enroll {alias}`."
+    )
+
+
 async def _check_sources(settings: Settings, host: HostConfig) -> list[tuple[str, str, str]]:
     """Read one line from each source through the real shim, as the agent would."""
     pool = SSHPool(settings.defaults)
@@ -2819,13 +2912,7 @@ async def _check_sources(settings: Settings, host: HostConfig) -> list[tuple[str
             except SSHError as exc:
                 rows.append((BAD, name, str(exc)))
                 continue
-            first = (res.stderr.strip().splitlines() or [""])[0]
-            if res.exit_code not in (0, 1):
-                rows.append((BAD, name, first[-160:] or f"exit {res.exit_code}"))
-            elif not res.stdout.strip():
-                rows.append((WARN, name, "readable, but empty"))
-            else:
-                rows.append((OK, name, res.stdout.strip().splitlines()[-1][:100]))
+            rows.append(_source_row(name, res.exit_code, res.stdout, res.stderr))
     finally:
         await pool.close()
     return rows
@@ -2864,8 +2951,13 @@ def cmd_logs(args: argparse.Namespace) -> int:
             say(f"  {'(path)':<{width}}  {'file':<7} {path} (tail/grep only)")
         if args.check and host.log_sources:
             say("")
-            for marker, name, detail in asyncio.run(_check_sources(settings, host)):
+            rows = asyncio.run(_check_sources(settings, host))
+            for marker, name, detail in rows:
                 say(f"{marker} {name}: {detail}")
+            unknown = sum(1 for _, _, detail in rows if NOT_A_SOURCE in detail)
+            if unknown:
+                say(policy_drift_hint(host.alias, unknown, len(rows)))
+            return 1 if any(marker == BAD for marker, _, _ in rows) else 0
         return 0
 
     sources = dict(host.log_sources)

@@ -142,6 +142,45 @@ def test_plain_enrol_works(host: rig.Host) -> None:
 
 
 # --------------------------------------------------------------------------------------
+# A leftover root policy shadowing a plain enrolment (found live on synapse-sandbox)
+# --------------------------------------------------------------------------------------
+
+
+def test_leftover_root_policy_is_found_and_plain_enrol_refuses(host: rig.Host) -> None:
+    code, out = _safereach(host, "logs", "add", host.alias, "shadowj=journal:shadow.service")
+    assert code == 0, out
+    code, out = _safereach(host, "logs", host.alias, "--check")
+    assert "unknown to the host" not in out, out
+    # What an old hardened attempt leaves behind: the shim reads this first.
+    host.exec(
+        "bash",
+        "-c",
+        "mkdir -p /etc/safereach && echo '{}' > /etc/safereach/config.json "
+        "&& chmod 0644 /etc/safereach/config.json",
+    )
+    try:
+        code, out = _safereach(host, "doctor")
+        assert "does not know log source" in out, out
+        code, out = _safereach(host, "logs", host.alias, "--check")
+        assert code == 1, out
+        assert "unknown to the host" in out and "leftover /etc/safereach/config.json" in out
+        before = host.exec("cat", "/home/ops/.config/safereach-shim/config.json")
+        code, out = _safereach(host, "enroll", host.alias, "--no-prompt")
+        assert code != 0, out
+        flat = " ".join(out.split())  # the advice is longer than one terminal line
+        assert "reads it before the policy a plain enrolment writes" in flat
+        assert "sudo rm /etc/safereach/config.json" in flat
+        after = host.exec("cat", "/home/ops/.config/safereach-shim/config.json")
+        assert before == after, "a refused enrolment must not touch the host"
+    finally:
+        host.exec("rm", "-f", "/etc/safereach/config.json")
+    code, out = _safereach(host, "logs", "remove", host.alias, "shadowj")
+    assert code == 0, out
+    code, out = _safereach(host, "doctor")
+    assert "does not know log source" not in out, out
+
+
+# --------------------------------------------------------------------------------------
 # Item 2: a source on the host but missing from hosts.yaml survives re-enrolment
 # --------------------------------------------------------------------------------------
 

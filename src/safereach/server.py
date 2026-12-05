@@ -399,6 +399,25 @@ async def _execute(app: AppContext, host: HostConfig, command: str) -> CommandRe
     )
 
 
+def log_refusal_message(alias: str, source: str, stderr: str) -> str:
+    """The shim's refusal of a ``read_logs``, with the way out when the lists disagree.
+
+    The agent picked ``source`` from this server's list, so a host answering "not a log
+    source" means hosts.yaml and the host's own policy are out of step. Retrying other
+    names will not help; only the operator can fix it.
+    """
+    message = stderr.strip() or "refused by the host"
+    if "is not a log source on this host" in message:
+        message += (
+            f"\nThis server's list for {alias!r} includes {source!r}, but the host's own "
+            "policy does not: the two are out of step (often a leftover "
+            "/etc/safereach/config.json shadowing a plain-mode enrolment). Tell the user to "
+            "run `safereach doctor`; meanwhile use run_command with docker logs, tail or "
+            "journalctl."
+        )
+    return message
+
+
 def _hint(host: HostConfig, argv: list[str], result: ExecResult) -> str | None:
     """Name the next step when a command ran fine but told the agent nothing.
 
@@ -725,7 +744,7 @@ async def read_logs(
         app.audit.rejected(
             host=cfg.alias, host_id=cfg.id, requested=wire, reason=raw.stderr.strip()
         )
-        raise ToolError(raw.stderr.strip() or "refused by the host")
+        raise ToolError(log_refusal_message(cfg.alias, source, raw.stderr))
 
     app.audit.allowed(
         host=cfg.alias,
