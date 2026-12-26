@@ -166,8 +166,9 @@ DOCKER = [
     "docker update --memory 1g app",
     # Short flags are refused wholesale for docker: -f is --follow on `logs` but
     # --filter on `ps`, and requiring long form removes the ambiguity class entirely.
+    # (0.5.5 reads `ps -a` as `ps --all`; see the `rewrites` in commands.yaml. Never -f.)
     "docker ps -f name=x",
-    "docker ps -a",
+    "docker inspect -a app",
     "docker logs -f app",
     # No bare-binary fallback for a binary that declares subcommand paths.
     "docker unknownsub app",
@@ -333,6 +334,24 @@ ACCEPTS: list[tuple[str, list[str]]] = [
     ("grep -i error /var/log/syslog", ["grep", "-i", "error", "/var/log/syslog"]),
     ("du -sh /var/log", ["du", "-s", "-h", "/var/log"]),
     ("docker ps --all", ["docker", "ps", "--all"]),
+    # 0.5.5: spellings with one harmless meaning, rewritten to the permitted form.
+    ("docker ps -a", ["docker", "ps", "--all"]),
+    ("docker container ls -a", ["docker", "container", "ls", "--all"]),
+    ("docker logs -t -n 50 app", ["docker", "logs", "--timestamps", "--tail", "50", "app"]),
+    ("docker logs -t app", ["docker", "logs", "--timestamps", "app", "--tail", "500"]),
+    ("head -60 /var/log/syslog", ["head", "-n", "60", "/var/log/syslog"]),
+    ("tail -60 /var/log/syslog", ["tail", "-n", "60", "/var/log/syslog"]),
+    ("ls -ld /var/log", ["ls", "-l", "-d", "/var/log"]),
+    ("ps -eo pid,comm --sort -rss", ["ps", "-e", "-o", "pid,comm", "--sort=-rss"]),
+    ("grep -im 5 x /var/log/syslog", ["grep", "-i", "-m", "5", "x", "/var/log/syslog"]),
+    (
+        'docker ps -a --format "{{.Names}}\\t{{.Status}} {{ .Ports }}"',
+        ["docker", "ps", "--all", "--format", "{{.Names}}\\t{{.Status}} {{ .Ports }}"],
+    ),
+    (
+        "docker ps --format 'table {{.ID}}|{{.Image}}'",
+        ["docker", "ps", "--format", "table {{.ID}}|{{.Image}}"],
+    ),
     ("docker inspect app", ["docker", "inspect", "app"]),
     # --tail is force-injected only when absent, and never leaves a stray value behind.
     ("docker logs app", ["docker", "logs", "app", "--tail", "500"]),

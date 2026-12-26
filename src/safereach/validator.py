@@ -379,7 +379,7 @@ def _is_novalue(v: Any) -> bool:
 
 def _norm_flag(raw: Any) -> dict[str, Any]:
     if _is_novalue(raw):
-        return {"value": None, "repeatable": False, "alias": None}
+        return {"value": None, "repeatable": False, "alias": None, "dash_value": False}
     if not isinstance(raw, dict):
         raise ValueError(f"malformed flag spec: {raw!r}")
     value = raw.get("value")
@@ -387,6 +387,7 @@ def _norm_flag(raw: Any) -> dict[str, Any]:
         "value": None if _is_novalue(value) else value,
         "repeatable": bool(raw.get("repeatable", False)),
         "alias": raw.get("alias"),
+        "dash_value": bool(raw.get("dash_value", False)),
     }
 
 
@@ -449,7 +450,7 @@ def _check_value(vspec: Any, value: str, flag: str, ctx: dict[str, Any]) -> None
     if kind == "regex":
         pattern = vspec.get("pattern")
         if not pattern or not re.fullmatch(pattern, value):
-            raise Rejected(f"value {value!r} is not permitted for {flag}")
+            raise Rejected(f"value {value!r} is not permitted for {flag}", vspec.get("hint"))
         return
 
     raise Rejected(f"{flag} has an unsupported value type in the spec")
@@ -771,13 +772,14 @@ def _check_url_host(url: str, allowed: list[str], denied: list[str] | None = Non
     if not allowed:
         raise Rejected(
             "this host has no permitted curl targets configured",
-            "add the target as host:port to 'curl_targets' for this host in hosts.yaml",
+            "the operator adds one with `safereach curl add <host> <port>`",
         )
     if not any(_target_matches(host, port, entry) for entry in allowed):
         raise Rejected(
             f"{host}:{port} is not a permitted curl target for this host",
             f"permitted targets: {', '.join(allowed)} "
-            "(a bare hostname covers ports 80 and 443 only)",
+            "(a bare hostname covers ports 80 and 443 only); the operator adds one with "
+            f"`safereach curl add <host> {host}:{port}`",
         )
 
 
@@ -827,7 +829,7 @@ def _match_subcommand_path(
         for entry in entries:
             if entry["path"] == candidate:
                 merged = dict(bspec)
-                for key in ("flags", "positionals", "force", "required_flags"):
+                for key in ("flags", "positionals", "force", "required_flags", "rewrites"):
                     if key in entry:
                         merged[key] = entry[key]
                 return candidate, merged, length
@@ -1118,6 +1120,13 @@ def _parse_args(
     denied = eff.get("deny_flags") or {}
     pspec = eff.get("positionals") or {"max": 0}
     short_forbidden = str(eff.get("short_flags", "")).lower() == "forbidden"
+    #: Spellings that mean exactly one permitted flag, replaced before anything is
+    #: checked: `docker ps -a` becomes `docker ps --all`, `head -60` becomes `head -n 60`.
+    #: The replacement then meets every rule below as if it had been typed, so a rewrite
+    #: can never permit something its long form does not.
+    rewrites = eff.get("rewrites") or {}
+    numeric_flag = eff.get("numeric_shorthand")
+    tokens = list(tokens)
 
     out: list[str] = []
     positionals: list[str] = []
@@ -1143,6 +1152,12 @@ def _parse_args(
             out.append(tok)
             i += 1
             continue
+
+        if numeric_flag and re.fullmatch(r"-[0-9]{1,6}", tok):
+            tokens[i : i + 1] = [numeric_flag, tok[1:]]
+            tok = tokens[i]
+        elif tok in rewrites:
+            tok = tokens[i] = rewrites[tok]
 
         name, inline = (tok.split("=", 1) + [None])[:2] if "=" in tok else (tok, None)
 
@@ -1177,13 +1192,24 @@ def _parse_args(
                 name = name[:2]
             else:
                 cluster = _expand_cluster(name, flags, binary)
+                # `-eo pid,comm`: the last letter may take a value. Peel the others off
+                # and let the loop meet `-o` on its own, with the usual value checks.
+                last = cluster.pop() if flags[cluster[-1]]["value"] is not None else None
+                if last is not None and inline is not None:
+                    raise Rejected(
+                        f"{last} takes a value and cannot be combined into {tok!r}",
+                        f"write {last} separately with its value",
+                    )
                 for single in cluster:
                     canon = flags[single]["canonical"]
                     if canon in seen and not flags[single]["repeatable"]:
                         raise Rejected(f"{single} given more than once")
                     seen.add(canon)
                     out.append(single)
-                i += 1
+                if last is not None:
+                    tokens[i] = last
+                else:
+                    i += 1
                 continue
 
         if spec_for_flag is None:
@@ -1208,6 +1234,7 @@ def _parse_args(
             continue
 
         # Flag expects a value: inline (--k=v), attached (-n200), or the next token.
+        attach = inline is not None
         if inline is not None:
             value = inline
             consumed = 1
@@ -1216,7 +1243,11 @@ def _parse_args(
             consumed = 2
             # A value that is itself an unconsumed flag means the caller dropped an
             # argument; silently eating the next flag would be worse than refusing.
-            if value.startswith("-") and len(value) > 1 and not _NUMERIC_RE.match(value):
+            # `ps --sort -rss` is the exception: there a leading dash means "descending",
+            # so it is read as the value unless it is a flag of this command.
+            dash_led = value.startswith("-") and len(value) > 1
+            attach = dash_led and spec_for_flag["dash_value"] and value not in flags
+            if dash_led and not attach and not _NUMERIC_RE.match(value):
                 raise Rejected(
                     f"{name} expects a value but was followed by {value!r}",
                     f"supply a value directly after {name}",
@@ -1225,7 +1256,7 @@ def _parse_args(
             raise Rejected(f"{name} expects a value but none was given")
 
         _check_value(vspec, value, name, ctx)
-        if inline is not None and value.startswith("-"):
+        if attach and value.startswith("-"):
             # Keep a dash-led value attached. Split into two tokens, `--sort=-rss` comes
             # back as `--sort -rss`, which the check above then reads as a dropped value
             # — so the shim refused what this side accepted, breaking idempotency.
@@ -1268,14 +1299,14 @@ def _check_positionals(
 
 def _expand_cluster(token: str, flags: dict[str, dict[str, Any]], binary: str) -> list[str]:
     letters = [f"-{ch}" for ch in token[1:]]
-    for single in letters:
+    for pos, single in enumerate(letters):
         spec_for_flag = flags.get(single)
         if spec_for_flag is None:
             raise Rejected(
                 f"{token!r} is not a permitted flag for {binary}",
                 f"{single} is not recognised",
             )
-        if spec_for_flag["value"] is not None:
+        if spec_for_flag["value"] is not None and pos < len(letters) - 1:
             raise Rejected(
                 f"{single} takes a value and cannot be combined into {token!r}",
                 f"write {single} separately with its value",
@@ -1320,7 +1351,12 @@ def spec_summary(
         if flags:
             entry["flags"] = sorted({f["canonical"] for f in flags.values()})
         if bspec.get("short_flags") == "forbidden":
-            entry["note"] = "long flags only (e.g. --follow, not -f)"
+            entry["note"] = (
+                "long flags only (e.g. --filter, not -f); docker's -a, and -t/-n on logs, are read "
+                "as their long form"
+                if binary == "docker"
+                else "long flags only (e.g. --follow, not -f)"
+            )
 
         pspec = bspec.get("positionals") or {}
         paths: list[str] = []
@@ -1347,6 +1383,16 @@ def spec_summary(
                 nested[" ".join(e["path"])] = sorted(_flag_table(e["flags"]).keys())
         if nested:
             entry["subcommand_flags"] = nested
+
+        # What a constrained value accepts, where guessing it costs a refusal.
+        hints = {}
+        for raw in bspec.get("subcommand_paths") or []:
+            e = _norm_path_entry(raw)
+            for flag, fspec in _flag_table(e.get("flags")).items():
+                if isinstance(fspec["value"], dict) and fspec["value"].get("hint"):
+                    hints[f"{' '.join(e['path'])} {flag}"] = fspec["value"]["hint"]
+        if hints:
+            entry["value_hints"] = hints
 
         out[binary] = entry
     return out

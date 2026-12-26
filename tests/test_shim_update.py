@@ -186,11 +186,12 @@ def test_server_forgets_a_stale_shim_so_a_fixed_host_works_without_restart(
         expected_fingerprint=NEW,
         settings=settings,
         pool=SimpleNamespace(shim_probe=shim_probe),
+        audit=SimpleNamespace(error=lambda **_: None),
     )
     with pytest.raises(ToolError, match="shim-update synapse-main"):
-        asyncio.run(server._ensure_shim(app, plain_host))
+        asyncio.run(server._ensure_shim(app, plain_host, "uptime"))
     assert "synapse-main" not in app.shim_versions
-    asyncio.run(server._ensure_shim(app, plain_host))  # the host was fixed meanwhile
+    asyncio.run(server._ensure_shim(app, plain_host, "uptime"))  # the host was fixed meanwhile
     assert app.shim_versions["synapse-main"] == NEW
 
 

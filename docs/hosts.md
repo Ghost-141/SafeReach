@@ -196,6 +196,30 @@ The account still needs read permission on the files. In plain mode it is your o
 account, which usually owns the app's logs already; in hardened mode grant the diag
 group read access to the directory.
 
+## Curl targets
+
+`curl` on a host reaches only the `host:port` pairs you permit. A new host permits
+`localhost` and `127.0.0.1`, which cover ports 80 and 443 and nothing else, so a health
+check on an app port is refused until you add it:
+
+```bash
+safereach curl web-1                  # what is permitted now
+safereach curl scan web-1             # what is listening; pick from a checklist
+safereach curl add web-1 3080         # localhost:3080 and 127.0.0.1:3080
+safereach curl add web-1 10.0.0.5:9000
+safereach curl remove web-1 3080
+```
+
+The scan names the process or container behind each port and connects to none of them.
+Nothing is ticked for you: permitting a port lets the agent GET **every** path on it, so
+leave out admin APIs and anything that returns secrets. Databases, SSH and known admin
+APIs (Consul, etcd, Kubernetes, Caddy) are left out of the checklist, and the host's Docker
+API port cannot be added at all.
+
+Both copies are updated: the host's own policy, which decides, and `hosts.yaml`. A hardened
+host needs sudo (you are asked for the password, or pass `--sudo-password-stdin`). Restart
+running agents afterwards.
+
 ## Container inspection
 
 `docker logs` covers apps logging to stdout. When a framework writes to a file instead

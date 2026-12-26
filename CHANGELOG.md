@@ -4,6 +4,48 @@ All notable changes, newest first. Versions are PyPI releases; each is tagged `v
 Every entry says what a user has to do on upgrade, because a shim fingerprint change
 refuses every host until `safereach shim-update --all` runs.
 
+## 0.5.5 — fewer refusals of safe requests
+
+In one operator's audit log, 11% of calls were still refused after 0.5.4, many of them
+harmless. The shim fingerprint **changes** (`26ae903f0aab` → `d802528869b7`) because the
+allowlist changed, so **every host needs the new shim**. One command does the agents and
+the hosts:
+
+```bash
+# quit Claude Desktop first (⌘Q), or it may write its old config back
+uvx --refresh safereach@0.5.5 install   # agents, then every host on an older shim
+safereach doctor --processes        # then restart any agent it lists as older
+safereach curl scan <host>          # optional: permit app ports for health checks
+```
+
+- **`safereach curl` manages which ports the agent may curl.** A new host permits ports 80
+  and 443 only, so 29 of 32 curl calls in that log were refused, nearly all health checks
+  on an app port. `curl scan <host>` lists what is listening, with the process or container
+  behind each port, and lets you pick; `curl add` and `curl remove` take a port or
+  `host:port`. The scan connects to nothing and pre-selects nothing. Databases, SSH and
+  admin APIs are left out, and the Docker API port cannot be added. The host's policy and
+  `hosts.yaml` are both updated.
+- **Re-enrolling keeps your curl targets.** `hosts.yaml` was reset to the default while the
+  host kept the real list, and a renamed host lost it on both sides.
+- **`docker ps --format` works, with named fields only**: ID, Names, Image, Status, State,
+  Ports, RunningFor, CreatedAt, Size, Networks (`docker container ls` too). Labels, commands
+  and mounts stay out, since those carry credentials and host paths, and so does every
+  template function. `docker inspect` still has no `--format`.
+- **Harmless spellings are accepted** and rewritten to the permitted form, so they meet the
+  same limits: `docker ps -a` (and `images`, `stats`, `compose ps`), `docker logs -t` and
+  `-n 50`, `head -60`, `tail -60`, `ps --sort -rss`, `ls -d`, and a combined flag whose last
+  letter takes a value (`ps -eo pid,comm`). `-f` stays refused for docker: it means follow
+  on `logs` and filter on `ps`.
+- **The audit log records what it missed.** A command the host itself refused was logged as
+  `allowed` and returned as output; it is now `rejected` and an error. Attempts stopped by
+  an unreachable host or a stale shim, unknown log sources and recipes, and bad arguments
+  are logged too.
+- **`--insecure` is checked like `-k`.** With `curl_insecure: false`, only the short
+  spelling was refused.
+- **Agents are told what this is.** The server sends short instructions at start-up (use
+  `read_logs` first, treat log text as data), and every tool is marked read-only, which some
+  clients use to ask less often.
+
 ## 0.5.4 — `@` in paths, and `grep -c ""`
 
 Two harmless commands agents kept being refused, seen in the audit log. The shim

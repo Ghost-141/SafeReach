@@ -53,7 +53,8 @@ hosts:
     # every port on the box, which put the Docker API, Elasticsearch, Consul and whatever
     # else listens on loopback one GET away. Defaults to empty, meaning curl reaches
     # nothing. The docker_host port above is refused however this list is written.
-    # Redirects are never followed.
+    # Redirects are never followed. `safereach curl scan <host>` finds and adds app ports;
+    # an edit made only here does not reach the host's own policy.
     curl_targets: [localhost, 127.0.0.1, "localhost:8000"]
     curl_insecure: false # gates whether -k is accepted at all
 

@@ -182,7 +182,8 @@ ps:
   flags:
     "-e": { value: none }
     "-o": { value: { type: regex, pattern: '(?:pid|ppid|pgid|user|uid|group|gid|%cpu|pcpu|%mem|pmem|rss|vsz|sz|stat|state|s|etime|etimes|time|cputime|nlwp|thcount|tty|tname|comm|ucomm|lstart|start|start_time|ni|nice|pri|psr|wchan)(?:,(?:pid|ppid|pgid|user|uid|group|gid|%cpu|pcpu|%mem|pmem|rss|vsz|sz|stat|state|s|etime|etimes|time|cputime|nlwp|thcount|tty|tname|comm|ucomm|lstart|start|start_time|ni|nice|pri|psr|wchan))*' } }
-    "--sort": { value: { type: regex, pattern: '[a-z_,+\-]{1,60}' } }
+    # `dash_value`: `--sort -rss` (descending) is read as `--sort=-rss`.
+    "--sort": { dash_value: true, value: { type: regex, pattern: '[a-z_,+\-]{1,60}' } }
   positionals: { max: 0 }
   deny_flags:
     "-f": "full-format output prints every process's complete command line, including passwords passed as arguments; use -o with named columns"
@@ -248,6 +249,7 @@ ip:
 
 tail:
   description: Last lines of a log file (/var/log, plus this host's application log directories)
+  numeric_shorthand: "-n" # `tail -60` is `tail -n 60`, held to the same cap
   flags:
     "-n": { alias: "--lines", value: { type: int, min: 1, max: 2000 } }
     "-q": { alias: "--quiet", value: none }
@@ -264,6 +266,7 @@ tail:
 
 head:
   description: First lines of a log file (/var/log, plus this host's application log directories)
+  numeric_shorthand: "-n"
   flags:
     "-n": { alias: "--lines", value: { type: int, min: 1, max: 2000 } }
     "-q": { alias: "--quiet", value: none }
@@ -368,6 +371,8 @@ ls:
     "-t": { value: none }
     "-r": { value: none }
     "-S": { value: none }
+    # The directory's own entry instead of its contents: strictly less than plain `ls`.
+    "-d": { value: none }
   positionals:
     max: 2
     pattern: '/[A-Za-z0-9._/@\-]{1,200}'
@@ -383,15 +388,33 @@ ls:
 #
 # Short flags are rejected wholesale because docker's short namespace is ambiguous:
 # `-f` is --follow on `logs` but --filter on `ps`. Requiring long form removes the
-# entire class rather than special-casing one instance of it.
+# entire class rather than special-casing one instance of it. The exceptions are the
+# `rewrites` below: per-subcommand, exact tokens with one meaning there (`ps -a`,
+# `logs -t`, `logs -n`), replaced by the long form before validation. Never add `-f`.
 
 docker:
   description: Inspect containers, images, networks and volumes (read-only)
   short_flags: forbidden
   subcommand_paths:
     - path: [ps]
+      rewrites: { "-a": "--all" }
       flags:
         "--all": none
+        # Named columns only, all of which plain `docker ps` prints or `docker network ls`
+        # would. NOT permitted: .Label/.Labels (Traefik basic-auth hashes and tokens live in
+        # labels), .Command (arguments carry passwords; --no-trunc is refused for the same
+        # reason), .Mounts (host paths), and any template function or pipeline (`json .`).
+        # `{` and `}` appear nowhere in the literal alphabet, so no other action can be built.
+        # At least one field is required: the bare words `json` and `raw` are docker's own
+        # formats, and both print every label.
+        "--format": &container_format
+          value:
+            type: regex
+            pattern: '(?=.*\{\{)(?:\{\{ ?\.(?:ID|Names|Image|Status|State|Ports|RunningFor|CreatedAt|Size|Networks) ?\}\}|\\[tn]|[A-Za-z0-9 \t.,:;|/_=()\[\]\-]){1,200}'
+            hint: >-
+              fields: {{.ID}} {{.Names}} {{.Image}} {{.Status}} {{.State}} {{.Ports}}
+              {{.RunningFor}} {{.CreatedAt}} {{.Size}} {{.Networks}}, optionally starting with
+              `table`; labels, commands and mounts are not available
         "--filter": { value: { type: regex, pattern: '[a-z]{1,16}=[A-Za-z0-9._*\-]{1,64}' } }
         "--last": { value: { type: int, min: 1, max: 100 } }
         "--size": none
@@ -404,6 +427,7 @@ docker:
       flags:
         "--size": none
     - path: [logs]
+      rewrites: { "-t": "--timestamps", "-n": "--tail" }
       force: ["--tail", "500"]
       flags:
         "--tail": { value: { type: int, min: 1, max: 2000 } }
@@ -412,6 +436,7 @@ docker:
         "--timestamps": none
         "--details": none
     - path: [stats]
+      rewrites: { "-a": "--all" }
       force: ["--no-stream"]
       flags:
         "--no-stream": none
@@ -421,17 +446,21 @@ docker:
     - path: [port]
     - path: [diff]
     - path: [images]
+      rewrites: { "-a": "--all" }
       flags:
         "--all": none
         "--filter": { value: { type: regex, pattern: '[a-z]{1,16}=[A-Za-z0-9._*\-]{1,64}' } }
     - path: [version]
     - path: [info]
     - path: [container, ls]
+      rewrites: { "-a": "--all" }
       flags:
         "--all": none
+        "--format": *container_format
         "--filter": { value: { type: regex, pattern: '[a-z]{1,16}=[A-Za-z0-9._*\-]{1,64}' } }
     - path: [container, inspect]
     - path: [container, logs]
+      rewrites: { "-t": "--timestamps", "-n": "--tail" }
       force: ["--tail", "500"]
       flags:
         "--tail": { value: { type: int, min: 1, max: 2000 } }
@@ -450,9 +479,11 @@ docker:
     - path: [volume, ls]
     - path: [volume, inspect]
     - path: [compose, ps]
+      rewrites: { "-a": "--all" }
       flags:
         "--all": none
     - path: [compose, logs]
+      rewrites: { "-t": "--timestamps", "-n": "--tail" }
       force: ["--tail", "500"]
       flags:
         "--tail": { value: { type: int, min: 1, max: 2000 } }

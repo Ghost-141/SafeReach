@@ -25,6 +25,7 @@ KNOWN_FINGERPRINTS: dict[str, str] = {
     "0.5.2": "1e1bfc69aca4",
     "0.5.3": "1e1bfc69aca4",
     "0.5.4": "26ae903f0aab",
+    "0.5.5": "d802528869b7",
 }
 
 
