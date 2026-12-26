@@ -4,6 +4,39 @@ All notable changes, newest first. Versions are PyPI releases; each is tagged `v
 Every entry says what a user has to do on upgrade, because a shim fingerprint change
 refuses every host until `safereach shim-update --all` runs.
 
+## 0.5.6 — install, upgrade and uninstall fixes
+
+The shim fingerprint is **unchanged**, so hosts already on the 0.5.5 shim need nothing.
+
+```bash
+# quit Claude Desktop first (⌘Q), or it may write its old config back
+uvx --refresh safereach@0.5.6 install
+```
+
+- **Your own settings on the safereach entry survive an upgrade.** `env`, timeouts,
+  `enabled = false` and auto-approved tools were dropped from every agent; now only
+  `command` and `args` change. Comments, formatting and accented characters in the rest of
+  the file stay as they were.
+- **Codex: `install` no longer writes a second, invalid section** when the header has a
+  comment after it or quotes around the name, and `uninstall` also removes sub-tables such
+  as `env`. An inline `mcp_servers = { … }` is refused, with the command to add by hand.
+- **Every config edit is checked before it is written**: the result must parse and differ
+  only in safereach's entry. Files are replaced in one step, and symlinks and modes kept.
+- **Claude Code keeps its old registration when adding the new one fails.**
+  `CLAUDE_CONFIG_DIR` is honoured, so a good registration is no longer reported as missing.
+- **Zed, VS Code and Gemini CLI configs with comments or trailing commas work.**
+- **`install` fails on an unreadable `hosts.yaml`** instead of finishing as if the hosts had
+  been checked.
+- **`--launcher script` no longer registers a path in uv's cache**, which broke at the next
+  cache clean.
+- **Printed commands work for `uvx` users**: `uvx safereach@0.5.6 doctor --fix` rather than
+  a bare `safereach` that is not on `PATH`.
+- **An older release's `install` leaves agents on a newer one alone** unless `--force`.
+- **`uninstall vscode` removes the entry** from the default profile; it used to print `ok`
+  and do nothing.
+- **Config backups are pruned to the newest five per file.** They can hold other servers'
+  tokens. Backups made by earlier versions count, so older ones go at the next change.
+
 ## 0.5.5 — fewer refusals of safe requests
 
 In one operator's audit log, 11% of calls were still refused after 0.5.4, many of them

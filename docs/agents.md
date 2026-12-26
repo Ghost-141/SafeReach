@@ -32,13 +32,22 @@ The same registration everywhere, rendered per agent:
 
 For file-based agents the entry is **merged** into the existing config: the file is read,
 a timestamped backup is written next to it, safereach's entry is added or replaced under
-that agent's key, and everything else in the file — your other MCP servers, your other
-settings — is written back unchanged. Two agents have shapes that are easy to get wrong
+that agent's key, and nothing else in the file changes: other MCP servers, other settings,
+comments and formatting stay as they are. Settings you added to safereach's own entry (`env`,
+timeouts, `enabled`, auto-approved tools) are kept too; only `command` and `args` are set.
+The newest five backups are kept. Comments and trailing commas are accepted where the agent
+accepts them (Zed, VS Code, Gemini CLI). A file laid out in a way the tool cannot edit safely,
+such as Codex servers in an inline table, is left alone, and the command to add by hand is
+printed. Two agents have shapes that are easy to get wrong
 and fail silently, VS Code's `servers` and Zed's `context_servers`, which is why each has
 its own adapter rather than a shared template.
 
 Re-running `install` is idempotent. `safereach uninstall` removes only safereach's entry
 and leaves the rest of the file alone.
+
+`CLAUDE_CONFIG_DIR` is honoured for Claude Code. If `claude mcp add` fails, the previous
+registration is put back. An agent already registered to a newer release is not moved back
+to an older one unless you pass `--force`.
 
 ## Options
 
@@ -63,7 +72,9 @@ it is the one form that works identically in every agent and does not depend on 
 virtualenv path that only exists on the machine that created it. `--launcher script`
 registers the `safereach` console script instead — the one on `PATH` from a
 `uv tool install` or `pipx` install, or failing that `python -m safereach` from the
-current interpreter, which is what a source checkout needs. `--launcher uvx` forces
+current interpreter, which is what a source checkout needs. Run through `uvx`, it looks past
+uv's own cache and refuses when there is no lasting install, because a cache path stops
+working at the next `uv cache clean`. `--launcher uvx` forces
 `uvx` even when `auto` would not have chosen it.
 
 ## When an agent is not listed

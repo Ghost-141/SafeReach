@@ -29,6 +29,8 @@ import time
 from pathlib import Path
 from typing import Any
 
+import yaml
+
 from . import __version__, curltargets, fingerprints, hostsfile, logsources, naming, shimbuild, sudo
 from .audit import AuditLog
 from .config import (
@@ -42,6 +44,7 @@ from .config import (
 from .console import console, status_mark, status_table
 from .discovery import scp_command, ssh_command
 from .install import adapters as ad
+from .invocation import is_ephemeral, runnable
 from .ssh import SHELL_ANSWERED, SSHError, SSHPool, unrestricted_key_message
 from .validator import (
     BUILTIN_DENY_PATHS,
@@ -65,7 +68,7 @@ def say(*parts: Any) -> None:
     Routed through the shared console so markup composes with the tables, and so there
     is exactly one place that could ever be pointed at the wrong stream.
     """
-    console.print(" ".join(str(p) for p in parts), markup=True, highlight=False)
+    console.print(runnable(" ".join(str(p) for p in parts)), markup=True, highlight=False)
 
 
 # --------------------------------------------------------------------------------------
@@ -135,20 +138,42 @@ def _cmd_install(args: argparse.Namespace) -> int:
             return 1
         say("Registering with detected agents: " + ", ".join(a.label for a in targets))
 
-    spec = ad.resolve_command(mode=args.launcher, version=None if args.unpinned else __version__)
+    if args.remove:
+        spec = ad.ServerSpec()  # removal goes by name; how it was launched does not matter
+    else:
+        try:
+            spec = ad.resolve_command(
+                mode=args.launcher, version=None if args.unpinned else __version__
+            )
+        except RuntimeError as exc:
+            say(f"{BAD} {exc}")
+            return 2
     if args.config:
         spec = ad.ServerSpec(
             command=spec.command,
             args=[*spec.args, "--config", str(Path(args.config).expanduser())],
         )
 
-    say(f"   server command: {spec.command} {' '.join(spec.args)}".rstrip())
+    if not args.remove:
+        say(f"   server command: {spec.command} {' '.join(spec.args)}".rstrip())
 
     failures = 0
     restart: list[str] = []
     wanted = ad.pinned_version(spec.as_dict())
     for adapter in targets:
-        if adapter.name == "claude-desktop" and not args.remove and ad.desktop_running():
+        if not args.remove and not args.force:
+            # `uvx safereach install` runs whatever version uv has cached. An old one used to
+            # repoint every agent backwards and call it "updated".
+            before = ad.read_registration(adapter)
+            if ad.is_newer(before.version, __version__):
+                say(
+                    f"{BAD} {adapter.label}: already on {before.version}, newer than this "
+                    f"{__version__}; left alone. Run `uvx safereach@latest install`, or pass "
+                    "--force to go back to this version."
+                )
+                failures += 1
+                continue
+        if adapter.name == "claude-desktop" and ad.desktop_running():
             say(
                 f"{WARN} Claude Desktop is running: quit it (⌘Q) first, or it may write its "
                 "old settings back over this change."
@@ -160,7 +185,11 @@ def _cmd_install(args: argparse.Namespace) -> int:
             failures += 1
             continue
         mark = BAD if result.startswith(("failed", "timed out")) else OK
-        if mark == OK and not args.remove:
+        if args.remove and "If VS Code still lists it" in result:
+            mark = WARN
+        # `code --add-mcp` hands over to a running window, which writes the file when it
+        # gets to it: reading back at once would report a failure that is only a delay.
+        if mark == OK and not args.remove and adapter.name != "vscode":
             # Read it back: a write returning is not the agent's config saying so.
             reg = ad.read_registration(adapter)
             if reg.state == "absent":
@@ -224,8 +253,15 @@ def _check_hosts_after_install(args: argparse.Namespace) -> int:
     """
     try:
         settings = load_settings(args.config)
-    except (FileNotFoundError, ValueError):
-        return 0
+    except FileNotFoundError:
+        return 0  # nothing enrolled yet
+    except (OSError, ValueError, TypeError, yaml.YAMLError) as exc:
+        say(
+            f"\n{BAD} hosts.yaml could not be read, so no host was checked or updated, and the "
+            "agents cannot start safereach until it is fixed:"
+        )
+        console.print(f"   {exc}", markup=False)
+        return 1
     if not settings.hosts:
         return 0
     expected = fingerprint(load_command_spec())
@@ -2205,7 +2241,11 @@ async def _probe_hosts(settings: Settings, expected: str) -> list[tuple[str, str
                     return (BAD, host.alias, unrestricted_key_message(host.alias))
                 if code == SHELL_ANSWERED:
                     return (WARN, host.alias, "client-only: no shim, this key has a shell")
-                return (WARN, host.alias, f"reachable, no shim — run `enroll {host.alias}`")
+                return (
+                    WARN,
+                    host.alias,
+                    f"reachable, no shim — run `safereach enroll {host.alias}`",
+                )
             if version != expected:
                 if fingerprints.classify(version, expected) == "unknown":
                     # The host is AHEAD: a newer safereach updated it. Pushing this
@@ -2224,7 +2264,7 @@ async def _probe_hosts(settings: Settings, expected: str) -> list[tuple[str, str
                     BAD,
                     host.alias,
                     f"shim {fingerprints.describe(version)} != expected {expected} — run "
-                    f"`doctor --fix` or `shim-update {host.alias}`",
+                    f"`safereach doctor --fix` or `safereach shim-update {host.alias}`",
                 )
             unknown = await _unknown_source(pool, host)
             if unknown:
@@ -2800,7 +2840,7 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
         rows = _fix_stale(rows, settings, args, expected)
     for marker, alias, detail in rows:
         status = {OK: "ok", WARN: "warn"}.get(marker, "bad")
-        table.add_row(status_mark(status), f"[host]{alias}[/host]", detail)
+        table.add_row(status_mark(status), f"[host]{alias}[/host]", runnable(detail))
         if marker != OK:
             problems += 1
     console.print(table)
@@ -3738,18 +3778,17 @@ def print_rich_help() -> None:
         ("safereach install", "register with Claude Code, Codex, Cursor, ..."),
         ("safereach doctor", "check that it all works"),
     ]:
-        quick.add_row(f"[cmd]{cmd}[/cmd]", f"[muted]{what}[/muted]")
+        quick.add_row(f"[cmd]{runnable(cmd)}[/cmd]", f"[muted]{what}[/muted]")
     console.print(quick)
 
+    prog = f"uvx safereach@{__version__}" if is_ephemeral() else "safereach"
     for title, rows in COMMAND_GROUPS:
         table = status_table("", "", title=title)
         for cmd, what in rows:
             table.add_row(f"[cmd]{cmd}[/cmd]", f"[muted]{what}[/muted]")
         console.print(table)
 
-    console.print(
-        "  [cmd]safereach <command> --help[/cmd]   [muted]details for any command[/muted]"
-    )
+    console.print(f"  [cmd]{prog} <command> --help[/cmd]   [muted]details for any command[/muted]")
     console.print(
         "\n  [muted]With no arguments safereach runs as an MCP server over stdio — how agents\n"
         "  launch it. You rarely need to run it that way yourself.[/muted]\n"
@@ -3833,7 +3872,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="host update: a root-owned shim behind a sudo that needs a password; read it "
         "from the first line of stdin instead of prompting",
     )
-    p.set_defaults(func=cmd_install, remove=False, force=False)
+    p.add_argument(
+        "--force",
+        action="store_true",
+        help="also repoint an agent registered to a NEWER version (a downgrade)",
+    )
+    p.set_defaults(func=cmd_install, remove=False)
 
     p = sub.add_parser("uninstall", help="remove this server's registration")
     p.add_argument("agents", nargs="*")
@@ -3841,7 +3885,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--list", action="store_true")
     p.add_argument("--launcher", choices=["auto", "uvx", "script"], default="auto")
     p.add_argument("--unpinned", action="store_true")
-    p.set_defaults(func=cmd_install, remove=True, no_host_check=True, no_host_update=True)
+    p.set_defaults(
+        func=cmd_install, remove=True, force=False, no_host_check=True, no_host_update=True
+    )
 
     p = sub.add_parser(
         "enroll",
