@@ -9,11 +9,13 @@ rather than ``mcpServers``, and Zed uses ``context_servers``.
 
 The rule that matters most here: these files hold the user's *other* MCP servers.
 Clobbering them would be the worst thing this tool could do on first run, so every write
-merges into existing content, backs the file up first, and is idempotent.
+merges into existing content, backs the file up first, and is idempotent. The edits
+themselves are in :mod:`.textedit`.
 """
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import platform
@@ -26,6 +28,10 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+
+from ..hostsfile import atomic_write
+from ..invocation import in_uv_cache
+from .textedit import CannotEdit, edit_json, edit_toml, merge_entry, parse_json
 
 __all__ = [
     "ADAPTERS",
@@ -66,6 +72,9 @@ class Adapter:
     probe: Callable[[], bool] | None = None
     install_cmd: Callable[[ServerSpec], list[str]] | None = None
     uninstall_cmd: Callable[[], list[str]] | None = None
+    #: The agent itself accepts comments and trailing commas in this file. Only then do we:
+    #: elsewhere, a file the agent cannot parse must not be reported as registered.
+    comments: bool = False
 
     def config_path(self) -> Path | None:
         return self.path_factory() if self.path_factory else None
@@ -104,7 +113,20 @@ def _claude_desktop_path() -> Path:
 
 def _claude_code_path() -> Path:
     """Where `claude mcp add --scope user` keeps user-scope servers."""
-    return _home() / ".claude.json"
+    custom = os.environ.get("CLAUDE_CONFIG_DIR")
+    return (Path(custom).expanduser() if custom else _home()) / ".claude.json"
+
+
+def _vscode_path() -> Path:
+    """The default profile's MCP file, which `code --add-mcp` writes."""
+    system = platform.system()
+    if system == "Darwin":
+        base = _home() / "Library/Application Support"
+    elif system == "Windows":
+        base = Path(os.environ.get("APPDATA", str(_home() / "AppData/Roaming")))
+    else:
+        base = _xdg_config()
+    return base / "Code/User/mcp.json"
 
 
 def _has(binary: str) -> bool:
@@ -166,6 +188,8 @@ ADAPTERS: dict[str, Adapter] = {
         name="vscode",
         label="VS Code / Copilot",
         kind="command",
+        root_key="servers",  # not mcpServers
+        comments=True,
         probe=lambda: _has("code"),
         install_cmd=lambda spec: [
             "code",
@@ -179,6 +203,7 @@ ADAPTERS: dict[str, Adapter] = {
         kind="json",
         root_key="context_servers",  # not mcpServers
         path_factory=lambda: _xdg_config() / "zed" / "settings.json",
+        comments=True,
     ),
     "gemini": Adapter(
         name="gemini",
@@ -186,6 +211,7 @@ ADAPTERS: dict[str, Adapter] = {
         kind="json",
         root_key="mcpServers",
         path_factory=lambda: _home() / ".gemini" / "settings.json",
+        comments=True,
     ),
 }
 
@@ -199,135 +225,201 @@ def detect_all() -> list[Adapter]:
 # --------------------------------------------------------------------------------------
 
 
+#: How many of our own backups of one config file are kept.
+BACKUPS_KEPT = 5
+_BACKUP_NAME = re.compile(r"\.bak-[0-9]{8}-[0-9]{6}(?:-[0-9]+)?$")
+
+
 def backup(path: Path) -> Path | None:
+    """Copy ``path`` beside itself with a timestamp, and drop all but the newest few.
+
+    Agent configs hold other servers' tokens, so copies must not pile up for ever. Only
+    names in exactly our own format are ever deleted.
+    """
     if not path.is_file():
         return None
     stamp = time.strftime("%Y%m%d-%H%M%S")
-    dest = path.with_suffix(path.suffix + f".bak-{stamp}")
+    base = f"{path.name}.bak-{stamp}"
+    # One past the highest used this second, not the first free: pruning frees low ones,
+    # and reusing them would put the newest copy first in line for deletion.
+    used = [
+        int(p.name[len(base) + 1 :] or 0)
+        for p in path.parent.iterdir()
+        if re.fullmatch(re.escape(base) + r"(?:-[0-9]+)?", p.name)
+    ]
+    dest = path.with_name(f"{base}-{max(used) + 1}" if used else base)
     shutil.copy2(path, dest)
+    ours = sorted(
+        (
+            p
+            for p in path.parent.iterdir()
+            if p.name.startswith(path.name + ".bak-")
+            and _BACKUP_NAME.fullmatch(p.name[len(path.name) :])
+        ),
+        key=lambda p: [int(n) for n in re.findall(r"[0-9]+", p.name[len(path.name) :])],
+    )
+    for old in ours[:-BACKUPS_KEPT]:
+        old.unlink(missing_ok=True)
     return dest
 
 
-def _load_json(path: Path) -> dict[str, Any]:
-    if not path.is_file():
-        return {}
-    text = path.read_text(encoding="utf-8").strip()
-    if not text:
-        return {}
+def _read(path: Path) -> str:
+    """The file's text with its line endings as they are; empty when there is no file."""
+    return path.read_bytes().decode("utf-8") if path.is_file() else ""
+
+
+def _write(path: Path, text: str) -> None:
+    """Back up, then replace the file in one step, keeping its mode.
+
+    Through a symlink to the real file: a dotfiles repository links these, and replacing
+    the link itself would silently detach it.
+    """
+    target = path.resolve()
+    backup(target)
+    mode = target.stat().st_mode & 0o777 if target.is_file() else 0o600
+    atomic_write(target, text, mode)
+
+
+def _by_hand(path: Path, why: object, spec: ServerSpec) -> RuntimeError:
+    return RuntimeError(
+        f"{path}: {why}. Nothing was changed; add the server by hand with command "
+        f"`{' '.join([spec.command, *spec.args])}`"
+    )
+
+
+def apply_json(
+    path: Path, root_key: str, spec: ServerSpec, remove: bool = False, comments: bool = False
+) -> str:
+    text = _read(path)
     try:
-        data = json.loads(text)
-    except json.JSONDecodeError as exc:
+        data = parse_json(text, comments)
+    except ValueError as exc:
         raise RuntimeError(
             f"{path} is not valid JSON ({exc}). Refusing to overwrite it — "
             "fix or move the file and re-run."
         ) from exc
-    if not isinstance(data, dict):
-        raise RuntimeError(f"{path}: expected a JSON object at the top level")
-    return data
-
-
-def apply_json(path: Path, root_key: str, spec: ServerSpec, remove: bool = False) -> str:
-    data = _load_json(path)
-    servers = data.get(root_key)
-    if servers is None:
-        servers = {}
+    servers = data.get(root_key, {})
     if not isinstance(servers, dict):
         raise RuntimeError(f"{path}: '{root_key}' exists but is not an object")
 
-    if remove:
-        if SERVER_KEY not in servers:
-            return "not present"
-        servers.pop(SERVER_KEY)
-        action = "removed"
-    else:
-        entry = spec.as_dict()
-        if servers.get(SERVER_KEY) == entry:
-            return "already up to date"
-        action = "updated" if SERVER_KEY in servers else "added"
-        servers[SERVER_KEY] = entry
-
-    data[root_key] = servers
-    backup(path)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
-    return action
-
-
-_TOML_SECTION_RE_TEMPLATE = r"^\[{key}\.{name}\]\n(?:(?!^\[).*\n?)*"
+    present = SERVER_KEY in servers
+    if remove and not present:
+        return "not present"
+    entry = None if remove else merge_entry(servers.get(SERVER_KEY), spec.as_dict())
+    if present and servers[SERVER_KEY] == entry:
+        return "already up to date"
+    try:
+        new = edit_json(text, root_key, SERVER_KEY, entry, comments)
+    except CannotEdit as exc:
+        raise _by_hand(path, exc, spec) from exc
+    _write(path, new)
+    return "removed" if remove else "updated" if present else "added"
 
 
 def apply_toml(path: Path, root_key: str, spec: ServerSpec, remove: bool = False) -> str:
-    """Edit only our own section, leaving the rest of the file byte-for-byte intact.
+    """Edit only our own section, leaving the rest of the file byte-for-byte intact."""
+    import tomllib
 
-    Round-tripping TOML through a parser and serialiser would discard the user's comments
-    and formatting, and there is no comment-preserving TOML writer in the standard
-    library. Targeted text replacement of a single section avoids the problem entirely.
-    """
-    text = path.read_text(encoding="utf-8") if path.is_file() else ""
-    pattern = re.compile(
-        _TOML_SECTION_RE_TEMPLATE.format(key=re.escape(root_key), name=re.escape(SERVER_KEY)),
-        re.MULTILINE,
-    )
+    text = _read(path)
+    try:
+        servers = tomllib.loads(text).get(root_key)
+        present = isinstance(servers, dict) and SERVER_KEY in servers
+        new = edit_toml(text, root_key, SERVER_KEY, None if remove else spec.as_dict())
+    except tomllib.TOMLDecodeError as exc:
+        raise RuntimeError(
+            f"{path} is not valid TOML ({exc}). Refusing to change it — fix the file and re-run."
+        ) from exc
+    except CannotEdit as exc:
+        raise _by_hand(path, exc, spec) from exc
 
-    if remove:
-        new_text, n = pattern.subn("", text)
-        if not n:
-            return "not present"
-        backup(path)
-        path.write_text(new_text, encoding="utf-8")
-        return "removed"
-
-    args_toml = ", ".join(json.dumps(a) for a in spec.args)
-    section = (
-        f"[{root_key}.{SERVER_KEY}]\ncommand = {json.dumps(spec.command)}\nargs = [{args_toml}]\n"
-    )
-
-    if pattern.search(text):
-        new_text, _ = pattern.subn(section, text, count=1)
-        action = "updated"
-    else:
-        sep = "" if not text or text.endswith("\n\n") else ("\n" if text.endswith("\n") else "\n\n")
-        new_text = text + sep + section
-        action = "added"
-
-    if new_text == text:
+    if remove and not present:
+        return "not present"
+    if new == text:
         return "already up to date"
-
-    backup(path)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(new_text, encoding="utf-8")
-    return action
+    _write(path, new)
+    return "removed" if remove else "updated" if present else "added"
 
 
-def apply_command(adapter: Adapter, spec: ServerSpec, remove: bool = False) -> str:
-    builder = adapter.uninstall_cmd if remove else adapter.install_cmd
-    if builder is None:
-        return "unsupported"
-
-    if not remove and adapter.uninstall_cmd is not None:
-        # These CLIs refuse to overwrite an existing entry, so a re-install reports
-        # "already exists" and silently keeps the OLD command — which is wrong after a
-        # rename or a launcher change. The JSON adapters update in place; this gives the
-        # command adapters the same behaviour.
-        subprocess.run(
-            adapter.uninstall_cmd(),
-            capture_output=True,
-            text=True,
-            timeout=30,
-            check=False,
-        )
-
-    cmd = builder() if remove else builder(spec)  # type: ignore[operator]
+def _run_cli(cmd: list[str]) -> str | None:
+    """Run one agent CLI command; None on success, else what to report."""
     try:
         proc = subprocess.run(cmd, capture_output=True, text=True, timeout=30, check=False)
     except FileNotFoundError:
-        return f"skipped ({cmd[0]} not found)"
+        return f"failed: {cmd[0]} not found"
     except subprocess.TimeoutExpired:
         return "timed out"
     if proc.returncode != 0:
         detail = (proc.stderr or proc.stdout or "").strip().splitlines()
         return f"failed: {detail[-1] if detail else proc.returncode}"
-    return "removed" if remove else "registered"
+    return None
+
+
+def _claude_add_json(entry: dict[str, Any]) -> list[str]:
+    return ["claude", "mcp", "add-json", SERVER_KEY, json.dumps(entry), "--scope", "user"]
+
+
+def _apply_claude_code(adapter: Adapter, spec: ServerSpec) -> str:
+    """Replace Claude Code's entry through its CLI, putting the old one back on failure.
+
+    `claude mcp add` refuses to overwrite, so the old entry has to go first. When the add
+    then failed, the user was left with no registration at all.
+    """
+    old = _registered_entry(adapter)
+    new = merge_entry(old, spec.as_dict())
+    if old is not None and {"args": [], **old} == {"args": [], **new}:
+        return "already up to date"
+    assert adapter.install_cmd is not None and adapter.uninstall_cmd is not None
+    with contextlib.suppress(OSError, subprocess.TimeoutExpired):
+        subprocess.run(
+            adapter.uninstall_cmd(), capture_output=True, text=True, timeout=30, check=False
+        )
+    # The plain form unless there is something of the user's to carry over.
+    extras = {k: v for k, v in new.items() if k not in ("command", "args") and v}
+    extras.pop("type", None)
+    failed = _run_cli(_claude_add_json(new) if extras else adapter.install_cmd(spec))
+    if failed is None:
+        return "registered"
+    if old is None:
+        return failed
+    if _registered_entry(adapter) == old:
+        return f"{failed} (the previous registration is unchanged)"
+    if _run_cli(_claude_add_json(old)) is None:
+        return f"{failed} (the previous registration was put back)"
+    # Names only: an entry's env can hold secrets, and this line gets pasted into issues.
+    return (
+        f"{failed}, and the previous registration could not be put back. Add it with: "
+        f"{' '.join(adapter.install_cmd(spec))}"
+    )
+
+
+def _remove_vscode(adapter: Adapter, spec: ServerSpec) -> str:
+    """VS Code has a command to add a server and none to remove one, so edit its file."""
+    path = _vscode_path()
+    if path.is_file():
+        result = apply_json(path, adapter.root_key, spec, remove=True, comments=True)
+        if result == "removed":
+            return result
+    return (
+        f"not present in {path}. If VS Code still lists it (another profile), remove it there "
+        "with the command `MCP: List Servers`"
+    )
+
+
+def apply_command(adapter: Adapter, spec: ServerSpec, remove: bool = False) -> str:
+    if adapter.name == "claude-code" and not remove:
+        return _apply_claude_code(adapter, spec)
+    if adapter.name == "vscode":
+        if remove:
+            return _remove_vscode(adapter, spec)
+        entry = merge_entry(_registered_entry(adapter), spec.as_dict())
+        failed = _run_cli(["code", "--add-mcp", json.dumps({"name": SERVER_KEY, **entry})])
+        return failed or "registered"
+    builder = adapter.uninstall_cmd
+    if builder is None:
+        return "failed: this agent has no command to remove a server"
+    if read_registration(adapter).state == "absent":
+        return "not present"
+    return _run_cli(builder()) or "removed"
 
 
 def apply(adapter: Adapter, spec: ServerSpec, remove: bool = False) -> str:
@@ -335,9 +427,9 @@ def apply(adapter: Adapter, spec: ServerSpec, remove: bool = False) -> str:
         return apply_command(adapter, spec, remove)
     path = adapter.config_path()
     if path is None:
-        return "unsupported"
+        return "failed: this agent has no known config file"
     if adapter.kind == "json":
-        return apply_json(path, adapter.root_key, spec, remove)
+        return apply_json(path, adapter.root_key, spec, remove, adapter.comments)
     if adapter.kind == "toml":
         return apply_toml(path, adapter.root_key, spec, remove)
     raise ValueError(f"unknown adapter kind {adapter.kind!r}")
@@ -362,9 +454,22 @@ def resolve_command(mode: str = "auto", version: str | None = None) -> ServerSpe
     if mode == "uvx" or (mode == "auto" and shutil.which("uvx")):
         pinned = f"{PACKAGE}@{version}" if version else PACKAGE
         return ServerSpec(command="uvx", args=[pinned])
-    found = shutil.which("safereach")
+    # `uvx` puts its own throwaway environment first on PATH. A path in there works today
+    # and disappears with the next cache clean, so look past it.
+    lasting = os.pathsep.join(
+        d
+        for d in os.environ.get("PATH", "").split(os.pathsep)
+        if d and not in_uv_cache(d) and not in_uv_cache(Path(d).resolve())
+    )
+    found = shutil.which("safereach", path=lasting)
     if found:
         return ServerSpec(command=found)
+    if in_uv_cache(sys.prefix) or in_uv_cache(Path(sys.prefix).resolve()):
+        raise RuntimeError(
+            "no lasting install of safereach to register: this one runs from uv's cache. Use "
+            f"`--launcher uvx`, or run `uv tool install {PACKAGE}"
+            f"{'==' + version if version else ''}` first"
+        )
     return ServerSpec(command=sys.executable, args=["-m", "safereach"])
 
 
@@ -399,42 +504,65 @@ def pinned_version(entry: dict[str, Any]) -> str | None:
     return None
 
 
+def is_newer(found: str | None, than: str) -> bool:
+    """Whether release ``found`` is later than ``than``. False when either is not X.Y.Z."""
+    try:
+        a, b = (tuple(int(p) for p in (v or "").split(".")) for v in (found, than))
+    except ValueError:
+        return False
+    return a > b
+
+
 def _entry_from_file(adapter: Adapter, path: Path) -> dict[str, Any] | None:
-    text = path.read_text(encoding="utf-8")
+    text = _read(path)
     if adapter.kind == "toml":
         import tomllib
 
         data: Any = tomllib.loads(text)
     else:
-        data = json.loads(text or "{}")
+        data = parse_json(text, adapter.comments)
     servers = data.get(adapter.root_key) if isinstance(data, dict) else None
     entry = servers.get(SERVER_KEY) if isinstance(servers, dict) else None
     return entry if isinstance(entry, dict) else None
 
 
+def _registration_file(adapter: Adapter) -> Path | None:
+    """The file an agent's entry is read from, including for those written through a CLI."""
+    if adapter.name == "claude-code":
+        return _claude_code_path()
+    if adapter.name == "vscode":
+        return _vscode_path()
+    return adapter.config_path()
+
+
+def _registered_entry(adapter: Adapter) -> dict[str, Any] | None:
+    """The agent's current safereach entry, or None when absent or unreadable."""
+    path = _registration_file(adapter)
+    if path is None or not path.is_file():
+        return None
+    try:
+        return _entry_from_file(adapter, path)
+    except Exception:  # noqa: BLE001 - callers treat "cannot tell" as "nothing to keep"
+        return None
+
+
 def read_registration(adapter: Adapter) -> Registration:
     """Read safereach's entry back from the agent's own config.
 
-    Claude Code is a command adapter, but its user-scope servers live in ~/.claude.json,
-    so it is read like a JSON one. VS Code keeps them in a profile this tool does not
-    parse; it reports ``unknown`` rather than a guess.
+    Claude Code and VS Code are registered through their CLIs but keep the entry in a JSON
+    file that can be read. VS Code may hold it in another profile's file instead, so for
+    it a missing entry is ``unknown`` rather than ``absent``.
     """
-    if adapter.name == "claude-code":
-        path: Path | None = _claude_code_path()
-        reader = Adapter(name=adapter.name, label=adapter.label, kind="json")
-    elif adapter.kind == "command":
-        return Registration("unknown")
-    else:
-        path = adapter.config_path()
-        reader = adapter
+    missing = "unknown" if adapter.name == "vscode" else "absent"
+    path = _registration_file(adapter)
     if path is None or not path.is_file():
-        return Registration("absent", path=path)
+        return Registration(missing, path=path)
     try:
-        entry = _entry_from_file(reader, path)
+        entry = _entry_from_file(adapter, path)
     except Exception:  # noqa: BLE001 - any parse problem is reported, not raised
         return Registration("unreadable", path=path)
     if entry is None:
-        return Registration("absent", path=path)
+        return Registration(missing, path=path)
     command = " ".join([str(entry.get("command") or ""), *map(str, entry.get("args") or [])])
     return Registration("registered", pinned_version(entry), command.strip(), path)
 

@@ -27,12 +27,13 @@ from typing import Any, Literal
 
 from mcp.server import MCPServer
 from mcp.server.mcpserver import Context
-from mcp.server.mcpserver.exceptions import ToolError
+from mcp.server.mcpserver.exceptions import ToolError as _ToolError
 from mcp.types import ToolAnnotations
 from pydantic import BaseModel, Field, create_model
 
 from .audit import AuditLog
 from .config import HostConfig, Settings, load_command_spec, load_settings
+from .invocation import runnable
 from .redact import (
     redact_docker_inspect,
     redact_text,
@@ -52,6 +53,14 @@ from .validator import (
 from .versioning import fingerprint
 
 log = logging.getLogger("safereach")
+
+
+class ToolError(_ToolError):
+    """The SDK's error, with any `safereach <command>` in a form the user can run."""
+
+    def __init__(self, message: str) -> None:
+        super().__init__(runnable(message))
+
 
 # Stdout is the JSON-RPC channel. A single stray print corrupts the protocol and the
 # agent sees an opaque parse failure, so all diagnostics go to stderr — set up here
@@ -472,7 +481,7 @@ async def _execute(app: AppContext, host: HostConfig, command: str) -> CommandRe
         stderr=result.stderr,
         truncated=result.truncated,
         duration_ms=result.duration_ms,
-        hint=_hint(host, argv, result),
+        hint=runnable(_hint(host, argv, result) or "") or None,
     )
 
 
@@ -954,20 +963,26 @@ async def check_connectivity(ctx: Context[AppContext], host: str | None = None) 
         app.shim_versions[cfg.alias] = version
         if version is None and code == SHELL_ANSWERED and cfg.shim_required(app.settings.defaults):
             return HostStatus(
-                host=cfg.alias, status="unrestricted", detail=unrestricted_key_message(cfg.alias)
+                host=cfg.alias,
+                status="unrestricted",
+                detail=runnable(unrestricted_key_message(cfg.alias)),
             )
         if version is None:
             return HostStatus(
                 host=cfg.alias,
                 status="shim-missing",
-                detail=f"reachable, but no safereach-shim; run `safereach provision {cfg.alias}`",
+                detail=runnable(
+                    f"reachable, but no safereach-shim; run `safereach provision {cfg.alias}`"
+                ),
             )
         if version != app.expected_fingerprint:
             return HostStatus(
                 host=cfg.alias,
                 status="shim-stale",
                 shim_version=version,
-                detail=f"expected {app.expected_fingerprint}; run `safereach shim-update {cfg.alias}`",
+                detail=runnable(
+                    f"expected {app.expected_fingerprint}; run `safereach shim-update {cfg.alias}`"
+                ),
             )
         return HostStatus(host=cfg.alias, status="ok", shim_version=version, detail="reachable")
 
