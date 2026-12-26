@@ -31,7 +31,7 @@ the network; `doctor` answers whether each one is reachable and hardened.
 | `hosts.yaml has it as hardened` (from `enroll`) | Re-enrolling without `--hardened` would switch the agent back to your own account. Add `--hardened`, or `--replace` if you mean it |
 | `SECURITY: the login shell … answered` | The key that connected has no forced command. Either no shim is installed, or ssh authenticated with a different key than the enrolled one. Re-enrol `--hardened` and check `doctor` |
 | `is the Docker API on this host` | `curl` never reaches the Docker proxy, however `curl_targets` is written; use `docker` |
-| `is not a permitted curl target` | `curl_targets` entries are `host:port`; a bare host means ports 80 and 443 only |
+| `is not a permitted curl target` | `curl_targets` entries are `host:port`; a bare host means ports 80 and 443 only. Permit an app port with `safereach curl add <host> <port>`, or pick from `safereach curl scan <host>`, then restart the agent |
 | `no permitted paths configured` | `--allow-exec` needs at least one `--exec-path` at enrolment |
 | `production is true, but:` | A client-only or `~/.ssh/config` host in a config with `defaults.production: true` |
 | `the enrolled key STILL authenticates` (from `unenroll`) | Cleanup ran but the key line is still in an `authorized_keys` somewhere — an account other than the one enrolment used, or a `~/.ssh/authorized_keys2`. Remove it by hand; the host stays in `hosts.yaml` until the probe fails |

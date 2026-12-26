@@ -233,8 +233,10 @@ def test_dash_led_inline_value_survives_the_round_trip(spec: dict, ctx: dict) ->
 
 
 def test_separated_dash_led_value_is_still_a_dropped_value(spec: dict, ctx: dict) -> None:
-    with pytest.raises(Rejected, match="expects a value"):
-        validate("ps -e --sort -rss", spec, ctx=ctx)
+    """`ps --sort -rss` means something (0.5.5); a following FLAG is still not a value."""
+    for command in ("ps --sort -e", "ps -e --sort --sort", "ps -e -o -rss", "docker logs -n -t a"):
+        with pytest.raises(Rejected, match="expects a value"):
+            validate(command, spec, ctx=ctx)
 
 
 # --------------------------------------------------------------------------------------

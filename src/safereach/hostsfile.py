@@ -31,6 +31,7 @@ __all__ = [
     "entries",
     "match_key",
     "merge",
+    "set_field",
 ]
 
 #: How many `hosts.yaml.bak-*` copies a write keeps.
@@ -149,6 +150,38 @@ def merge(text: str, blocks: list[tuple[str, str | None, list[str]]]) -> MergeRe
 
     result.kept = [k for k in existing if k not in touched]
     result.text = "".join(lines)
+    return result
+
+
+def set_field(text: str, key: str, name: str, new: str) -> str:
+    """Set one field of one host to the single line ``new``; keep every other byte.
+
+    The old value may be one line, or run on over deeper lines or a ``- item`` list.
+    The result is parsed back, so a layout this does not understand is an error rather
+    than a damaged file.
+    """
+    lines = text.splitlines(keepends=True)
+    span = block_span(lines, key)
+    if span is None:
+        raise RuntimeError(f"no host entry named {key!r} in this file's usual layout")
+    start, end = span
+    at = next((i for i in range(start + 1, end) if lines[i].startswith(f"    {name}:")), None)
+    if at is None:
+        at = stop = end
+        while at > start + 1 and not lines[at - 1].strip():
+            at = stop = at - 1
+        if not lines[at - 1].endswith("\n"):
+            lines[at - 1] += "\n"
+    else:
+        stop = at + 1
+        while stop < end and lines[stop].startswith(("     ", "    - ", "    ]")):
+            stop += 1
+    result = "".join([*lines[:at], new + "\n", *lines[stop:]])
+
+    want = entries(text)
+    want[key] = {**want[key], **yaml.safe_load(new)}
+    if entries(result) != want:
+        raise RuntimeError(f"could not edit {name!r} of {key!r} safely; edit hosts.yaml by hand")
     return result
 
 

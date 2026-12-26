@@ -25,9 +25,11 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 IMAGE = "safereach-e2e-host"
-CONTAINER = "safereach-e2e-host"
-VOLUME = "safereach-e2e-docker"
-CONTAINERD_VOLUME = "safereach-e2e-containerd"
+#: Set this and SAFEREACH_E2E_PORT to run two test files side by side, each on its own host.
+_NAME = os.environ.get("SAFEREACH_E2E_NAME", "")
+CONTAINER = f"safereach-e2e-host{_NAME}"
+VOLUME = f"safereach-e2e-docker{_NAME}"
+CONTAINERD_VOLUME = f"safereach-e2e-containerd{_NAME}"
 PORT = int(os.environ.get("SAFEREACH_E2E_PORT", "2222"))
 ADMIN = "ops"
 ALIAS = "e2e-prod"

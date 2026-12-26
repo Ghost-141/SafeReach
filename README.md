@@ -20,8 +20,8 @@ or reach a host it wasn't granted.
 ## Quick start
 
 ```bash
-uvx safereach@0.5.4 enroll --all      # set up every server you can already ssh to
-uvx safereach@0.5.4 install           # register with your agents
+uvx safereach@0.5.5 enroll --all      # set up every server you can already ssh to
+uvx safereach@0.5.5 install           # register with your agents
 ```
 
 Two commands. **No sudo required, no config file to edit, nothing installed globally.**
@@ -87,7 +87,7 @@ mode, one container.
 ### Recommended — `uvx`, pinned
 
 ```bash
-uvx safereach@0.5.4 --help
+uvx safereach@0.5.5 --help
 ```
 
 Nothing installed globally, and it is the one launch form that works identically for every
@@ -103,7 +103,7 @@ recommended.
 ### Alternative — a persistent install
 
 ```bash
-uv tool install safereach==0.5.4
+uv tool install safereach==0.5.5
 ```
 
 To work from a checkout, see [CONTRIBUTING.md](CONTRIBUTING.md#development-setup).
@@ -202,7 +202,7 @@ Before pointing an agent at a host that matters:
 - [ ] `defaults.production: true` in `hosts.yaml`, so weaker modes cannot creep back in
 - [ ] `safereach hosts` shows only the hosts you meant, every one `enrolled`
 - [ ] `safereach doctor` shows every host `hardened`, shim fingerprint matching
-- [ ] `curl_targets` lists only the `host:port` pairs the agent needs, or is empty
+- [ ] `safereach curl <host>` lists only the `host:port` pairs the agent needs, or nothing
 - [ ] `--allow-exec` off, or on with explicit `--exec-container` and `--exec-path`
 - [ ] `--elevated` recipes limited to what is needed (`dmesg-recent` is usually enough)
 - [ ] `hosts.yaml` and the key under `~/.config/safereach/keys` are mode `0600`
@@ -217,6 +217,10 @@ the host:
 safereach unenroll myserver --yes          # keeps the diag account and the audit log
 safereach unenroll myserver --yes --remove-user --purge-log
 ```
+
+To let the agent check an app's health endpoint, permit its port:
+`safereach curl scan <host>` lists what is listening and lets you pick
+([details](docs/hosts.md#curl-targets)).
 
 Naming and renaming hosts, the comparison of the three enrolment modes, removing a host,
 and reading logs inside containers: [docs/hosts.md](docs/hosts.md).
@@ -263,7 +267,7 @@ one is needed (or `--sudo-password-stdin`). A host on a newer shim is left alone
 Coming from 0.4.0: `install`, then `safereach doctor --fix` — it updates the shim on
 every stale host, plain or hardened, and checks each one with the enrolled key. Then
 `safereach logs scan <host>` to pick each host's log sources. Coming from 0.1.1? Go
-straight to 0.5.4 and run all three. Until the new shim is on a host, a
+straight to 0.5.5 and run all three. Until the new shim is on a host, a
 host on the old rules is **refused**, with a message naming the fingerprints — a host
 quietly running an older, looser allowlist is the failure mode this tool exists to
 prevent. Enrolment is idempotent, so re-running it is always safe.

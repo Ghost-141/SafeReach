@@ -29,7 +29,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-from . import __version__, fingerprints, hostsfile, logsources, naming, shimbuild, sudo
+from . import __version__, curltargets, fingerprints, hostsfile, logsources, naming, shimbuild, sudo
 from .audit import AuditLog
 from .config import (
     DEFAULT_CONFIG_PATH,
@@ -48,6 +48,7 @@ from .validator import (
     Rejected,
     check_log_dir,
     check_log_source,
+    docker_host_deny_targets,
     render,
     validate,
 )
@@ -933,6 +934,21 @@ def _existing_log_paths(settings: Settings | None, alias: str) -> list[str]:
     return list(host.log_paths) if host else []
 
 
+#: What a first enrolment permits: ports 80 and 443 on the host itself.
+DEFAULT_CURL_TARGETS = ("localhost", "127.0.0.1")
+
+
+def _existing_curl_targets(settings: Settings | None, alias: str) -> list[str]:
+    """The host's curl targets, for both its policy and its hosts.yaml entry.
+
+    Both must come from here. Re-enrolling used to write the operator's list to the host
+    but the default to hosts.yaml, and matched by name only, so a renamed host lost it
+    on both sides.
+    """
+    host = _existing_host(settings, alias)
+    return list(host.curl_targets) if host else list(DEFAULT_CURL_TARGETS)
+
+
 def _choose_log_sources(
     alias: str,
     ssh_argv: list[str],
@@ -1144,7 +1160,7 @@ def _enroll_one(
     host_cfg = settings.hosts.get(alias) if settings else None
     conf = {
         "allow": sorted(host_cfg.allow) if host_cfg and host_cfg.allow else list(DEFAULT_ALLOW),
-        "curl_targets": sorted(host_cfg.curl_targets) if host_cfg else ["localhost", "127.0.0.1"],
+        "curl_targets": _existing_curl_targets(settings, alias),
         "deny_paths": list(DEFAULT_DENY_PATHS),
         "secret_env_keys": _discover_env_keys(alias),
         "docker_host": host_cfg.docker_host if host_cfg else None,
@@ -1391,7 +1407,7 @@ def _enroll_hardened(
     host_cfg = settings.hosts.get(alias) if settings else None
     conf = {
         "allow": sorted(host_cfg.allow) if host_cfg and host_cfg.allow else list(DEFAULT_ALLOW),
-        "curl_targets": sorted(host_cfg.curl_targets) if host_cfg else ["localhost", "127.0.0.1"],
+        "curl_targets": _existing_curl_targets(settings, alias),
         "deny_paths": list(DEFAULT_DENY_PATHS),
         "secret_env_keys": env_keys,
         "digest_key": digest_key,
@@ -1818,6 +1834,7 @@ def _cmd_enroll(args: argparse.Namespace) -> int:
                     elevated=args.elevated,
                     log_paths=log_paths.get(alias) or [],
                     sources=log_sources.get(alias) or {},
+                    curl_targets=_existing_curl_targets(settings, alias),
                 ),
             )
         )
@@ -1851,6 +1868,7 @@ def _host_block(
     elevated: list[str],
     log_paths: list[str],
     sources: dict[str, dict[str, str]],
+    curl_targets: list[str],
 ) -> list[str]:
     """One host's hosts.yaml block, without line ends."""
     alias = host["alias"]
@@ -1877,7 +1895,7 @@ def _host_block(
         f"    key: {KEY_PATH}",
         f'    description: "{host["description"]}"',
         f"    allow: [{', '.join(DEFAULT_ALLOW)}]",
-        "    curl_targets: [localhost, 127.0.0.1]",
+        curltargets.yaml_line(curl_targets),
         *([f"    elevated: [{', '.join(elevated)}]"] if elevated else []),
         *([f"    log_paths: [{', '.join(log_paths)}]"] if log_paths else []),
         *logsources.yaml_lines(sources),
@@ -2996,6 +3014,127 @@ def cmd_logs(args: argparse.Namespace) -> int:
 
 
 # --------------------------------------------------------------------------------------
+# curl — which host:port pairs the agent may curl on a host
+# --------------------------------------------------------------------------------------
+
+_CURL_ACTIONS = ("list", "scan", "add", "remove")
+
+
+def _host_policy_request(
+    alias: str, ssh_argv: list[str], mode: str, params: dict[str, Any], args: argparse.Namespace
+) -> dict[str, Any] | None:
+    """Run one hostlogs mode, as root where the host's policy is root-owned; None on failure."""
+    code, res, err = logsources.run_hostlogs(ssh_argv, mode, params, sudo=False)
+    if code == 3:
+        stdin_password = []
+        if args.sudo_password_stdin and not sudo.has_password(ssh_argv):
+            stdin_password = [sys.stdin.readline().rstrip("\r\n")]
+        if not _ensure_sudo_on(alias, ssh_argv, args, stdin_password):
+            return None
+        code, res, err = logsources.run_hostlogs(ssh_argv, mode, params, sudo=True)
+    if code != 0 or not res or not res.get("ok"):
+        say(f"{BAD} {alias}: {((res or {}).get('error') or err or f'exit {code}')[-200:]}")
+        return None
+    return res
+
+
+def cmd_curl(args: argparse.Namespace) -> int:
+    try:
+        return _curl(args)
+    finally:
+        sudo.forget_all()
+
+
+def _curl(args: argparse.Namespace) -> int:
+    words = list(args.words)
+    action = words.pop(0) if words[0] in _CURL_ACTIONS else "list"
+    editing = action in ("add", "remove")
+    if not words or (editing and len(words) < 2) or (not editing and len(words) > 1):
+        say(f"{BAD} usage: safereach curl \\[{'|'.join(_CURL_ACTIONS)}] HOST PORT|HOST:PORT …")
+        return 2
+    try:
+        settings = load_settings(args.config)
+        host = settings.host(words[0])
+    except (FileNotFoundError, ValueError, KeyError) as exc:
+        say(f"{BAD} {exc}")
+        return 1
+    alias, current = host.alias, list(host.curl_targets)
+    denied = docker_host_deny_targets(host.docker_host)
+
+    if action == "list":
+        for target in current:
+            say(f"  {target}" + ("" if ":" in target else "  (ports 80 and 443)"))
+        if not current:
+            say(f"{alias}: curl reaches nothing. Find ports with `safereach curl scan {alias}`.")
+        return 0
+
+    wanted: list[str] = []
+    try:
+        for word in words[1:]:
+            wanted += curltargets.parse_target(word)
+    except Rejected as rej:
+        say(f"{BAD} {rej.render()}")
+        return 2
+
+    ssh_argv = _admin_ssh_argv(host, alias, args)
+    if action == "scan":
+        facts = _host_policy_request(alias, ssh_argv, "listeners", {}, args)
+        if facts is None:
+            return 1
+        items, skipped = curltargets.build_listeners(facts, current, denied)
+        if args.no_prompt or args.sudo_password_stdin or not sys.stdin.isatty():
+            say(curltargets.render_list(alias, items, skipped))
+            say(f"   Nothing changed. Permit one with `safereach curl add {alias} PORT`.")
+            return 0
+        wanted = curltargets.choose(alias, items, skipped, ask=_ask, show=say)
+
+    if action == "remove":
+        missing = [t for t in wanted if t not in current]
+        # A bare port means both loopback names; one of them being absent is fine.
+        if len(missing) == len(wanted):
+            say(f"{BAD} {alias} has no curl target {', '.join(words[1:])}")
+            return 2
+        targets = [t for t in current if t not in wanted]
+    else:
+        blocked = [t for t in wanted if curltargets.denied_target(t, denied)]
+        if blocked:
+            say(f"{BAD} {', '.join(blocked)} is the Docker API on {alias} and is never permitted")
+            return 2
+        targets = current + [t for t in dict.fromkeys(wanted) if t not in current]
+    if targets == current:
+        say(f"{OK} {alias}: curl targets unchanged")
+        return 0
+
+    # Work out the hosts.yaml edit before touching the host, so a file this cannot edit
+    # leaves both sides as they were.
+    path = settings.source_path or DEFAULT_CONFIG_PATH
+    key = next(k for k, h in settings.hosts.items() if h is host)
+    try:
+        text = hostsfile.set_field(
+            path.read_text(encoding="utf-8"), key, "curl_targets", curltargets.yaml_line(targets)
+        )
+    except RuntimeError as exc:
+        say(f"{BAD} {exc}")
+        return 1
+    # A client-only host has no shim and so no policy of its own; hosts.yaml is all there is.
+    if host.shim_required(settings.defaults):
+        res = _host_policy_request(alias, ssh_argv, "curl", {"curl_targets": targets}, args)
+        if res is None:
+            return 1
+        lost = [t for t in res.get("previous") or [] if t not in current and t not in targets]
+        if lost:
+            say(
+                f"{WARN} {alias}: the host also permitted {', '.join(lost)}, which hosts.yaml did "
+                "not list; it no longer does"
+            )
+    hostsfile.backup(path)
+    hostsfile.atomic_write(path, text)
+    say(f"{OK} {alias}: curl may now reach {', '.join(targets) or 'nothing'}; hosts.yaml updated")
+    say("   Running agents see this after a restart.")
+    return 0
+
+
+# --------------------------------------------------------------------------------------
 # provision / shim-update
 # --------------------------------------------------------------------------------------
 
@@ -3866,6 +4005,29 @@ def build_parser() -> argparse.ArgumentParser:
         help="account with sudo, used as admin@hostname when no alias resolves to the host",
     )
     p.set_defaults(func=cmd_logs)
+
+    p = sub.add_parser(
+        "curl",
+        help="which ports the agent may curl on a host: list, scan for more, add, remove",
+        description="safereach curl HOST | curl scan HOST | curl add HOST PORT|HOST:PORT … | "
+        "curl remove HOST PORT|HOST:PORT …",
+    )
+    p.add_argument("words", nargs="+", metavar="[ACTION] HOST [TARGET …]")
+    p.add_argument("--no-prompt", action="store_true", help="scan: print the list, change nothing")
+    p.add_argument(
+        "--sudo-password-stdin",
+        action="store_true",
+        help="a hardened host whose sudo needs a password: read it from the first line of stdin",
+    )
+    p.add_argument(
+        "--via", metavar="SSH_ALIAS", help="ssh_config alias with admin access to the host"
+    )
+    p.add_argument(
+        "--admin-user",
+        default=os.environ.get("USER", "root"),
+        help="account with sudo, used as admin@hostname when no alias resolves to the host",
+    )
+    p.set_defaults(func=cmd_curl)
 
     p = sub.add_parser("validate", help="check a command against the allowlist, offline")
     p.add_argument("command")

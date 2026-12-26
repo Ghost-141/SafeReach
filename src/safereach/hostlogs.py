@@ -2,7 +2,7 @@
 
 Sent as a script on stdin (``python3 -I - <mode> <base64 json>``), never installed, so it
 is stdlib-only and written for the oldest Python 3 a shim host may have (3.7: no walrus,
-no ``match``). Two modes:
+no ``match``). Its modes:
 
 ``discover``
     Read-only. Reports where logs are, as facts — directory names, file names, sizes and
@@ -19,6 +19,16 @@ no ``match``). Two modes:
     source's directory with POSIX ACLs — default ACLs too, so files created by log
     rotation stay readable — and revokes grants for sources that were removed. Every
     grant is recorded in the policy so ``unenroll`` can take it back precisely.
+
+``policy``
+    Read-only. The log settings the host enforces today.
+
+``listeners``
+    Read-only. Listening TCP ports with the process and container names behind them, for
+    ``safereach curl scan``. Connects to none of them.
+
+``curl``
+    Writes ``curl_targets`` into the host's own policy file, keeping every other key.
 """
 
 import base64
@@ -28,6 +38,7 @@ import grp
 import json
 import os
 import pwd
+import re
 import shutil
 import stat
 import subprocess
@@ -379,6 +390,17 @@ def _revoke(group, directory):
     return bad
 
 
+def _write_policy(path, cfg, st):
+    """Replace the policy through a rename, keeping the mode and owner it had."""
+    tmp = path + ".new"
+    with open(tmp, "w") as fh:
+        json.dump(cfg, fh, indent=2)
+    os.chmod(tmp, stat.S_IMODE(st.st_mode))
+    if os.geteuid() == 0:
+        os.chown(tmp, st.st_uid, st.st_gid)
+    os.replace(tmp, path)
+
+
 def apply(params):
     path = ROOT_POLICY if os.path.exists(ROOT_POLICY) else os.path.expanduser(USER_POLICY)
     if path == ROOT_POLICY and os.geteuid() != 0:
@@ -440,13 +462,7 @@ def apply(params):
             cfg["granted_acls"] = granted
             acl = "ok" if not failures else "partial"
 
-    tmp = path + ".new"
-    with open(tmp, "w") as fh:
-        json.dump(cfg, fh, indent=2)
-    os.chmod(tmp, stat.S_IMODE(st.st_mode))
-    if os.geteuid() == 0:
-        os.chown(tmp, st.st_uid, st.st_gid)
-    os.replace(tmp, path)
+    _write_policy(path, cfg, st)
     _emit({"ok": True, "policy": path, "acl": acl, "granted": granted, "revoked": revoked})
     return 0
 
@@ -483,12 +499,98 @@ def policy(params):
     return 0
 
 
-MODES = {"discover": discover, "apply": apply, "policy": policy}
+# --------------------------------------------------------------------------------------
+# listeners / curl — which ports the agent may curl
+# --------------------------------------------------------------------------------------
+
+_SS_PROCESS = re.compile(r'"([^"]+)"')
+_PUBLISHED = re.compile(r":([0-9]+)(?:-([0-9]+))?->")
+
+
+def _parse_ss(text):
+    """``ss -H -tlnp`` lines -> address, port and process name of each listener."""
+    out = []
+    for line in text.splitlines():
+        cols = line.split(None, 5)
+        if len(cols) < 5 or cols[0] != "LISTEN":
+            continue
+        addr, _, port = cols[3].rpartition(":")
+        if not port.isdigit():
+            continue
+        name = _SS_PROCESS.search(cols[5]) if len(cols) > 5 else None
+        out.append(
+            {
+                "addr": addr.strip("[]").split("%")[0],
+                "port": int(port),
+                "process": name.group(1) if name else None,
+            }
+        )
+    return out
+
+
+def _parse_published(text):
+    """``docker ps`` name/ports lines -> the host ports each container publishes."""
+    out = []
+    for line in text.splitlines():
+        name, _, ports = line.partition("\t")
+        seen = set()
+        for low, high in _PUBLISHED.findall(ports):
+            seen.update(range(int(low), min(int(high or low), int(low) + 100) + 1))
+        out += [{"name": name, "port": p} for p in sorted(seen)]
+    return out
+
+
+def listeners(params):
+    # Only root sees which process owns another account's socket.
+    if os.path.exists(ROOT_POLICY) and os.geteuid() != 0:
+        _emit({"ok": False, "need_root": True})
+        return NEED_ROOT
+    text = _run(["ss", "-H", "-tlnp"])
+    if text is None:
+        _emit({"ok": False, "error": "`ss` did not run on this host (package iproute2)"})
+        return 1
+    published = _run(["docker", "ps", "--format", "{{.Names}}\t{{.Ports}}"])
+    _emit(
+        {"ok": True, "listeners": _parse_ss(text), "containers": _parse_published(published or "")}
+    )
+    return 0
+
+
+def curl(params):
+    path = ROOT_POLICY if os.path.exists(ROOT_POLICY) else os.path.expanduser(USER_POLICY)
+    if path == ROOT_POLICY and os.geteuid() != 0:
+        _emit({"ok": False, "need_root": True})
+        return NEED_ROOT
+    targets = params.get("curl_targets")
+    if not isinstance(targets, list) or not all(isinstance(t, str) for t in targets):
+        _emit({"ok": False, "error": "curl_targets must be a list of strings"})
+        return 1
+    try:
+        with open(path) as fh:
+            cfg = json.load(fh)
+        st = os.stat(path)
+    except (OSError, ValueError) as exc:
+        _emit({"ok": False, "error": f"cannot read {path}: {exc}"})
+        return 1
+    previous = cfg.get("curl_targets") or []
+    cfg["curl_targets"] = targets
+    _write_policy(path, cfg, st)
+    _emit({"ok": True, "policy": path, "previous": previous})
+    return 0
+
+
+MODES = {
+    "discover": discover,
+    "apply": apply,
+    "policy": policy,
+    "listeners": listeners,
+    "curl": curl,
+}
 
 
 def main(argv):
     if len(argv) != 3 or argv[1] not in MODES:
-        sys.stderr.write("usage: hostlogs.py discover|apply|policy BASE64-JSON\n")
+        sys.stderr.write("usage: hostlogs.py discover|apply|policy|listeners|curl BASE64-JSON\n")
         return 2
     params = json.loads(base64.b64decode(argv[2]).decode("utf-8"))
     return MODES[argv[1]](params)

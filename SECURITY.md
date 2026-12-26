@@ -46,7 +46,8 @@ the socket proxy. A proxy bug lands on an account that cannot do much anyway.
 filters it. `systemctl show` requires `--property` from a safe enum, so `Environment=` is
 unrequestable, and `systemctl cat` is denied (it prints the unit file, `Environment=` and
 all). `docker inspect` has no `--format` — a Go template reaches `Config.Env` in text form,
-past the JSON mask — and `docker history` is denied (`ENV` build layers). `ps` has no
+past the JSON mask — and `docker ps --format` takes a fixed set of fields, without labels,
+commands or mounts. `docker history` is denied (`ENV` build layers). `ps` has no
 full-format flags and its `-o` columns are an enum with no `args`/`cmd`/`command`, so
 `mysql -pSECRET` in a process list cannot be printed. `docker compose config` is denied
 (it renders every resolved secret and has no flag to suppress them); `--services` is a

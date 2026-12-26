@@ -467,6 +467,60 @@ def test_at_paths_and_empty_grep_pattern_run_on_the_host(
 
 
 # --------------------------------------------------------------------------------------
+# 0.5.5: docker ps --format, rewritten spellings, and `safereach curl`
+# --------------------------------------------------------------------------------------
+
+
+def test_format_and_rewritten_spellings_run_on_the_host(
+    host: rig.Host, enrolled: dict[str, str]
+) -> None:
+    proc = _run(host, enrolled, 'docker ps -a --filter name=app --format "{{.Names}}|{{.State}}"')
+    assert proc.returncode == 0, proc.stderr
+    assert "app|running" in proc.stdout.splitlines()
+    assert _run(host, enrolled, 'docker ps --format "{{.Labels}}"').returncode == 92
+
+    for command in (
+        "docker logs -t -n 5 app",
+        "ls -ld /var/log",
+        "ps -eo pid,rss,comm --sort -rss",
+        "head -3 /var/log/dpkg.log",
+    ):
+        proc = _run(host, enrolled, command)
+        assert proc.returncode == 0, (command, proc.stderr)
+    rss = _run(host, enrolled, "ps -eo rss --sort -rss").stdout.split()[1:]
+    assert [int(n) for n in rss] == sorted((int(n) for n in rss), reverse=True)
+
+
+def test_curl_scan_add_and_remove_change_what_the_host_permits(
+    host: rig.Host, enrolled: dict[str, str]
+) -> None:
+    host.exec(
+        "systemd-run", "--unit=sr-web", "python3", "-m", "http.server", "3080",
+        "--bind", "127.0.0.1", "--directory", "/srv",
+    )  # fmt: skip
+    host.exec(
+        "sh", "-c", "for i in $(seq 50); do curl -s localhost:3080 >/dev/null && exit; sleep 0.2; done; exit 1"
+    )  # fmt: skip
+    url = "curl -s -o /dev/null -w %{http_code} http://127.0.0.1:3080/"
+    assert _run(host, enrolled, url).returncode == 92
+    before = host.exec("stat", "-c", "%U:%G:%a", "/etc/safereach/config.json")
+
+    scan = host.safereach("curl", "scan", host.alias)
+    assert "3080" in scan.stderr and "python3" in scan.stderr
+    assert "22 (SSH)" in scan.stderr
+    assert _run(host, enrolled, url).returncode == 92  # looking permits nothing
+
+    host.safereach("curl", "add", host.alias, "3080")
+    proc = _run(host, enrolled, url)
+    assert (proc.returncode, proc.stdout.strip()) == (0, "200"), proc.stderr
+    assert host.exec("stat", "-c", "%U:%G:%a", "/etc/safereach/config.json") == before
+    assert "127.0.0.1:3080" in host.safereach("curl", host.alias).stderr
+
+    host.safereach("curl", "remove", host.alias, "3080")
+    assert _run(host, enrolled, url).returncode == 92
+
+
+# --------------------------------------------------------------------------------------
 # Last: take the host out again, and prove nothing is left. Module-scoped fixtures mean
 # this must be the final test in the file.
 # --------------------------------------------------------------------------------------
