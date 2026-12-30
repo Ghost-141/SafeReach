@@ -379,7 +379,13 @@ def _is_novalue(v: Any) -> bool:
 
 def _norm_flag(raw: Any) -> dict[str, Any]:
     if _is_novalue(raw):
-        return {"value": None, "repeatable": False, "alias": None, "dash_value": False}
+        return {
+            "value": None,
+            "repeatable": False,
+            "alias": None,
+            "dash_value": False,
+            "attach": False,
+        }
     if not isinstance(raw, dict):
         raise ValueError(f"malformed flag spec: {raw!r}")
     value = raw.get("value")
@@ -388,6 +394,8 @@ def _norm_flag(raw: Any) -> dict[str, Any]:
         "repeatable": bool(raw.get("repeatable", False)),
         "alias": raw.get("alias"),
         "dash_value": bool(raw.get("dash_value", False)),
+        # Emitted as one `--flag=value` token, for tools that accept no other form.
+        "attach": bool(raw.get("attach", False)),
     }
 
 
@@ -657,6 +665,10 @@ def _check_positional(value: str, pspec: dict[str, Any], ctx: dict[str, Any]) ->
         if ctx.get("resolve_symlinks"):
             _check_resolved(value, prefixes, ctx)
 
+    name_key = pspec.get("name_allowlist_from")
+    if name_key:
+        _check_host_name(value, ctx.get(name_key) or [])
+
     allow_key = pspec.get("host_allowlist_from")
     if allow_key:
         _check_url_host(value, ctx.get(allow_key) or [], ctx.get("curl_deny_targets") or [])
@@ -736,6 +748,21 @@ def docker_host_deny_targets(docker_host: str | None) -> list[str]:
     if parts.hostname.lower() in {"localhost", "127.0.0.1", "::1", "0.0.0.0"}:
         names |= {"localhost", "127.0.0.1", "[::1]"}
     return sorted(f"{n}:{parts.port}" for n in names)
+
+
+def _check_host_name(name: str, allowed: list[str]) -> None:
+    """Pin a DNS lookup to names the operator already listed for curl.
+
+    A lookup of `<anything>.evil.tld` carries `<anything>` to whoever runs evil.tld, so an
+    open resolver is the outbound channel that pinning curl's target exists to close.
+    """
+    names = sorted({_parse_target(entry)[0] for entry in allowed})
+    if name.lower() not in names:
+        raise Rejected(
+            f"{name!r} is not a name this host may look up",
+            f"permitted names: {', '.join(names) or '(none)'}; the operator adds one with "
+            f"`safereach curl add <host> {name.lower()}`",
+        )
 
 
 def _check_url_host(url: str, allowed: list[str], denied: list[str] | None = None) -> None:
@@ -829,9 +856,17 @@ def _match_subcommand_path(
         for entry in entries:
             if entry["path"] == candidate:
                 merged = dict(bspec)
-                for key in ("flags", "positionals", "force", "required_flags", "rewrites"):
+                for key in (
+                    "flags",
+                    "positionals",
+                    "force",
+                    "force_unless",
+                    "required_flags",
+                    "rewrites",
+                ):
                     if key in entry:
                         merged[key] = entry[key]
+                merged["own_flags"] = tuple(entry.get("flags") or ())
                 return candidate, merged, length
 
     available = sorted(" ".join(e["path"]) for e in entries)
@@ -1035,17 +1070,23 @@ def validate_argv(
     if allow is not None and binary not in effective_allow(allow):
         raise Rejected(
             f"{binary!r} is not permitted on this host",
-            "call `list_hosts` to see what each host allows",
+            "call `list_hosts` to see what each host allows; the operator adds it with "
+            f"`safereach tools add <host> {binary}`",
         )
 
     bspec = dict(spec[binary])
     ctx["reject_at_values"] = bool(bspec.get("reject_at_values"))
 
     rest = argv[1:]
+    if not rest and bspec.get("bare_args"):
+        # The bare form is refused or unsafe, and there is one obvious thing it means.
+        rest = [str(t) for t in bspec["bare_args"]]
 
-    # 6. Subcommand path.
+    # 6. Subcommand path. Some tools take flags ahead of it (`kubectl -n prod get pods`);
+    #    those named in the spec are set aside and then checked with all the others.
+    lead, rest = _lift_leading_flags(rest, bspec)
     subpath, eff, eaten = _match_subcommand_path(rest, bspec, binary)
-    rest = rest[eaten:]
+    rest = [*lead, *rest[eaten:]]
 
     # 7. Flags and positionals.
     accepted, seen = _parse_args(rest, eff, binary, ctx)
@@ -1069,11 +1110,53 @@ def validate_argv(
             )
 
     # 8. Force-injected arguments.
-    force = eff.get("force") or eff.get("force_flags") or eff.get("force_args") or []
+    force = list(eff.get("force") or eff.get("force_flags") or eff.get("force_args") or [])
+    when = eff.get("force_when")
+    if when and seen & set(when["any_of"]):
+        force += when["args"]
     injected = _inject_force(force, _flag_table(eff.get("flags")), seen)
+    injected += _inject_unless(eff.get("force_unless"), accepted)
 
-    out = [binary, *subpath, *accepted, *injected]
+    if bspec.get("flags_first"):
+        # `ip addr -br` is an error: ip reads its options only before the object. All of
+        # them are valueless here, so a dash is enough to tell one from an argument.
+        options = [t for t in accepted if t.startswith("-")]
+        accepted = [t for t in accepted if not t.startswith("-")]
+        out = [binary, *options, *subpath, *accepted, *injected]
+    else:
+        out = [binary, *subpath, *accepted, *injected]
     return ValidationResult(argv=out, binary=binary, subcommand=subpath, injected=tuple(injected))
+
+
+def _lift_leading_flags(tokens: list[str], bspec: dict[str, Any]) -> tuple[list[str], list[str]]:
+    """Split off the flags a spec allows before the subcommand: ``(flags, the rest)``.
+
+    ``leading_flags`` maps each spelling to whether it takes a value. Nothing is approved
+    here: the tokens go on to `_parse_args` under the matched subcommand's own rules.
+    """
+    leading = bspec.get("leading_flags") or {}
+    i = 0
+    while i < len(tokens):
+        name, eq, _ = tokens[i].partition("=")
+        if name not in leading:
+            break
+        i += 2 if leading[name] and not eq else 1
+    return tokens[:i], tokens[i:]
+
+
+def _inject_unless(rule: dict[str, Any] | None, accepted: list[str]) -> list[str]:
+    """``force_unless``: arguments added unless a flag already has a value of some kind.
+
+    `docker events` prints exec command lines, passwords included, unless it is filtered
+    by event. `--filter` may also name a container, so its mere presence proves nothing;
+    what has to be there is a value starting with ``event=``.
+    """
+    if not rule:
+        return []
+    pairs = zip(accepted, accepted[1:])  # noqa: B905 - 3.7 on the host has no strict=
+    if any(flag == rule["flag"] and v.startswith(rule["prefix"]) for flag, v in pairs):
+        return []
+    return [str(t) for t in rule["args"]]
 
 
 def _inject_force(force: list[Any], flags: dict[str, dict[str, Any]], seen: set[str]) -> list[str]:
@@ -1092,13 +1175,14 @@ def _inject_force(force: list[Any], flags: dict[str, dict[str, Any]], seen: set[
     i = 0
     while i < len(force):
         tok = str(force[i])
-        spec_for_flag = flags.get(tok)
-        canonical = spec_for_flag["canonical"] if spec_for_flag else tok
+        name, inline, _ = tok.partition("=") if tok.startswith("--") else (tok, "", "")
+        spec_for_flag = flags.get(name)
+        canonical = spec_for_flag["canonical"] if spec_for_flag else name
 
         # Consume an accompanying value if the next entry is not itself a flag.
         value: str | None = None
         takes_value = spec_for_flag is None or spec_for_flag["value"] is not None
-        if takes_value and i + 1 < len(force):
+        if takes_value and not inline and i + 1 < len(force):
             nxt = str(force[i + 1])
             if not nxt.startswith("-"):
                 value = nxt
@@ -1118,6 +1202,7 @@ def _parse_args(
 ) -> tuple[list[str], set[str]]:
     flags = _flag_table(eff.get("flags"))
     denied = eff.get("deny_flags") or {}
+    own_flags = eff.get("own_flags") or ()
     pspec = eff.get("positionals") or {"max": 0}
     short_forbidden = str(eff.get("short_flags", "")).lower() == "forbidden"
     #: Spellings that mean exactly one permitted flag, replaced before anything is
@@ -1161,8 +1246,10 @@ def _parse_args(
 
         name, inline = (tok.split("=", 1) + [None])[:2] if "=" in tok else (tok, None)
 
-        # Explicit denials first — they carry a reason worth showing.
-        if name in denied:
+        # Explicit denials first — they carry a reason worth showing. A subcommand may
+        # still permit a flag the binary denies, as its own entry with its own values
+        # (`rollout status --watch=false`).
+        if name in denied and name not in own_flags:
             raise Rejected(
                 f"{name} is never permitted for {binary} — {denied[name]}",
                 f"see `describe_commands` for the permitted {binary} flags",
@@ -1256,7 +1343,7 @@ def _parse_args(
             raise Rejected(f"{name} expects a value but none was given")
 
         _check_value(vspec, value, name, ctx)
-        if attach and value.startswith("-"):
+        if spec_for_flag["attach"] or (attach and value.startswith("-")):
             # Keep a dash-led value attached. Split into two tokens, `--sort=-rss` comes
             # back as `--sort -rss`, which the check above then reads as a dropped value
             # — so the shim refused what this side accepted, breaking idempotency.
@@ -1283,6 +1370,9 @@ def _check_positionals(
     max_pos = pspec.get("max", 0)
     if len(values) > max_pos:
         raise Rejected(f"{binary} accepts at most {max_pos} argument(s), got {len(values)}")
+    counts = pspec.get("counts")
+    if counts and len(values) not in counts:
+        raise Rejected(f"{binary} cannot be run with {len(values)} argument(s)", pspec.get("hint"))
 
     per_index = pspec.get("specs") or []
     rest = pspec.get("rest")
@@ -1355,7 +1445,7 @@ def spec_summary(
                 "long flags only (e.g. --filter, not -f); docker's -a, and -t/-n on logs, are read "
                 "as their long form"
                 if binary == "docker"
-                else "long flags only (e.g. --follow, not -f)"
+                else "long flags, or -n (namespace), -A, -l, -o, -c and -p where they apply"
             )
 
         pspec = bspec.get("positionals") or {}
@@ -1385,7 +1475,11 @@ def spec_summary(
             entry["subcommand_flags"] = nested
 
         # What a constrained value accepts, where guessing it costs a refusal.
-        hints = {}
+        hints = {
+            flag: fspec["value"]["hint"]
+            for flag, fspec in flags.items()
+            if isinstance(fspec["value"], dict) and fspec["value"].get("hint")
+        }
         for raw in bspec.get("subcommand_paths") or []:
             e = _norm_path_entry(raw)
             for flag, fspec in _flag_table(e.get("flags")).items():
@@ -1425,7 +1519,7 @@ def keeps_tail(argv: list[str]) -> bool:
     if binary in _TAIL_FIRST_BINARIES:
         return True
     if binary in ("docker", "kubectl"):
-        return "logs" in argv[1:4]
+        return "logs" in argv[1:4] or argv[1:2] == ["events"]
     return False
 
 

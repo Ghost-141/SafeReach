@@ -29,6 +29,9 @@ no ``match``). Its modes:
 
 ``curl``
     Writes ``curl_targets`` into the host's own policy file, keeping every other key.
+
+``tools``
+    The same for ``allow``, the list of tools the agent may run.
 """
 
 import base64
@@ -557,13 +560,25 @@ def listeners(params):
 
 
 def curl(params):
+    return _set_list(params, "curl_targets")
+
+
+def tools(params):
+    # An empty list would lock the host out, and only by accident.
+    if params.get("allow") == []:
+        _emit({"ok": False, "error": "refusing to write an empty allow list"})
+        return 1
+    return _set_list(params, "allow")
+
+
+def _set_list(params, key):
     path = ROOT_POLICY if os.path.exists(ROOT_POLICY) else os.path.expanduser(USER_POLICY)
     if path == ROOT_POLICY and os.geteuid() != 0:
         _emit({"ok": False, "need_root": True})
         return NEED_ROOT
-    targets = params.get("curl_targets")
-    if not isinstance(targets, list) or not all(isinstance(t, str) for t in targets):
-        _emit({"ok": False, "error": "curl_targets must be a list of strings"})
+    values = params.get(key)
+    if not isinstance(values, list) or not all(isinstance(v, str) for v in values):
+        _emit({"ok": False, "error": key + " must be a list of strings"})
         return 1
     try:
         with open(path) as fh:
@@ -572,8 +587,8 @@ def curl(params):
     except (OSError, ValueError) as exc:
         _emit({"ok": False, "error": f"cannot read {path}: {exc}"})
         return 1
-    previous = cfg.get("curl_targets") or []
-    cfg["curl_targets"] = targets
+    previous = cfg.get(key) or []
+    cfg[key] = values
     _write_policy(path, cfg, st)
     _emit({"ok": True, "policy": path, "previous": previous})
     return 0
@@ -585,12 +600,15 @@ MODES = {
     "policy": policy,
     "listeners": listeners,
     "curl": curl,
+    "tools": tools,
 }
 
 
 def main(argv):
     if len(argv) != 3 or argv[1] not in MODES:
-        sys.stderr.write("usage: hostlogs.py discover|apply|policy|listeners|curl BASE64-JSON\n")
+        sys.stderr.write(
+            "usage: hostlogs.py discover|apply|policy|listeners|curl|tools BASE64-JSON\n"
+        )
         return 2
     params = json.loads(base64.b64decode(argv[2]).decode("utf-8"))
     return MODES[argv[1]](params)

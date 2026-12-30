@@ -38,6 +38,9 @@ the network; `doctor` answers whether each one is reachable and hardened.
 | `SECURITY: the login shell … answered` | The key that connected has no forced command. Either no shim is installed, or ssh authenticated with a different key than the enrolled one. Re-enrol `--hardened` and check `doctor` |
 | `is the Docker API on this host` | `curl` never reaches the Docker proxy, however `curl_targets` is written; use `docker` |
 | `is not a permitted curl target` | `curl_targets` entries are `host:port`; a bare host means ports 80 and 443 only. Permit an app port with `safereach curl add <host> <port>`, or pick from `safereach curl scan <host>`, then restart the agent |
+| `is not permitted on this host` | The command is not on this host's list. See it with `safereach tools <host>`, add it with `safereach tools add <host> <command>`, then restart the agent |
+| `is not a name this host may look up` | `getent` resolves only names in the host's curl targets: `safereach curl add <host> <name>` |
+| `docker system df` answers `403` | The host's Docker proxy is from before 0.6.0. Run `safereach enroll <host> --hardened` again |
 | `no permitted paths configured` | `--allow-exec` needs at least one `--exec-path` at enrolment |
 | `production is true, but:` | A client-only or `~/.ssh/config` host in a config with `defaults.production: true` |
 | `the enrolled key STILL authenticates` (from `unenroll`) | Cleanup ran but the key line is still in an `authorized_keys` somewhere — an account other than the one enrolment used, or a `~/.ssh/authorized_keys2`. Remove it by hand; the host stays in `hosts.yaml` until the probe fails |

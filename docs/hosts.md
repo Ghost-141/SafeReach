@@ -196,6 +196,36 @@ The account still needs read permission on the files. In plain mode it is your o
 account, which usually owns the app's logs already; in hardened mode grant the diag
 group read access to the directory.
 
+## Tools
+
+Each host has its own list of commands the agent may run. It is enforced on the host and
+kept in `hosts.yaml` too, so change it with the command, which edits both:
+
+```bash
+safereach tools web-1                     # what is permitted, and what can be added
+safereach tools add web-1 kubectl
+safereach tools add --all defaults        # every host: everything a new host gets today
+safereach tools remove web-1 docker
+```
+
+Restart your agents afterwards. Re-enrolling keeps the list. Being on it lets a command run
+only in its read-only forms; `describe_commands` shows the agent which those are.
+
+**kubectl** is not a default. It uses `~/.kube/config` of the account safereach connects as
+(the `diag` account on a hardened host); `KUBECONFIG` is not read, and on k3s the admin file
+under `/etc/rancher` is root's. Give that account a kubeconfig bound to a role that cannot
+read secrets. The role is the real limit.
+
+**nvidia-smi** answers with a table of memory, load, temperature and power. Process names are
+left out because they can carry command-line arguments; ask for
+`--query-compute-apps=pid,used_memory` and look the PIDs up with `ps -e -o pid,user,comm`.
+
+**getent** resolves a name the way the host's applications do, for names in the host's curl
+targets only. A lookup of any name at all would be a way to send data out.
+
+**docker system df** needs the Docker proxy from 0.6.0. A host hardened earlier answers
+`403` until you run `safereach enroll <host> --hardened` again.
+
 ## Curl targets
 
 `curl` on a host reaches only the `host:port` pairs you permit. A new host permits
@@ -209,6 +239,10 @@ safereach curl add web-1 3080         # localhost:3080 and 127.0.0.1:3080
 safereach curl add web-1 10.0.0.5:9000
 safereach curl remove web-1 3080
 ```
+
+To let the agent check a certificate's expiry date, permit the site's name and port, for
+example `safereach curl add web-1 app.example.com:443`. The agent then runs
+`curl -vI https://app.example.com/`.
 
 The scan names the process or container behind each port and connects to none of them.
 Nothing is ticked for you: permitting a port lets the agent GET **every** path on it, so

@@ -160,7 +160,7 @@ DOCKER = [
     "docker save alpine",
     "docker login -u x -p y",
     "docker swarm init",
-    "docker events",
+    "docker events --filter event=exec_start",
     "docker logs --follow app",
     "docker attach app",
     "docker update --memory 1g app",
