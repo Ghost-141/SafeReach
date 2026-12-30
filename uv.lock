@@ -846,7 +846,7 @@ wheels = [
 
 [[package]]
 name = "safereach"
-version = "0.5.6"
+version = "0.5.7"
 source = { editable = "." }
 dependencies = [
     { name = "asyncssh" },

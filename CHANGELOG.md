@@ -4,6 +4,24 @@ All notable changes, newest first. Versions are PyPI releases; each is tagged `v
 Every entry says what a user has to do on upgrade, because a shim fingerprint change
 refuses every host until `safereach shim-update --all` runs.
 
+## 0.5.7 — `enroll` checks the host's Python first
+
+The shim fingerprint is **unchanged**, so hosts already on the 0.5.5 shim need nothing.
+
+```bash
+# quit Claude Desktop first (⌘Q), or it may write its old config back
+uvx --refresh safereach@0.5.7 install
+```
+
+- **`enroll` checks the host's Python before it changes anything.** The shim needs Python
+  3.7 or newer; on RHEL, Rocky or Alma 8, where `python3` is 3.6, enrolment used to install
+  the shim and the key line and then fail on a `SyntaxError`. It now stops first and prints
+  how to install a newer one. With several hosts, the others are still enrolled.
+  `provision` and `shim/install.sh` check too.
+- **`enroll` says what it is doing at each step.** It was silent through seven or more SSH
+  connections, which on a host with slow logins looked like a hang.
+- **The README said "any Python 3" for managed hosts.** It is 3.7 or newer.
+
 ## 0.5.6 — install, upgrade and uninstall fixes
 
 The shim fingerprint is **unchanged**, so hosts already on the 0.5.5 shim need nothing.

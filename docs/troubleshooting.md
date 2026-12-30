@@ -18,6 +18,8 @@ the network; `doctor` answers whether each one is reachable and hardened.
 | Symptom | Cause, and what to do |
 |---|---|
 | `no safereach-shim installed` | Run `safereach enroll <host>` |
+| `python3 on this host is 3.6.x` / `python3 not found on this host` (from `enroll`) | The shim needs Python 3.7 or newer. Nothing was changed on the host. See [the host's Python is too old](#the-hosts-python-is-too-old) |
+| `SyntaxError: future feature annotations is not defined`, or `unexpected keyword argument 'text'` | Same cause, from 0.5.6 or earlier, which did not check first. The shim and key line it left behind cannot run anything; the next successful `enroll` replaces them |
 | `shim <x> != expected <y>` | The host is **behind**: the allowlist changed with this release. Run `doctor --fix` or `shim-update --all`. Hosts are refused until you do — see [Upgrading](../README.md#upgrading) and [fingerprint mismatch](#refused-fingerprint-mismatch) |
 | `runs a newer safereach-shim` / `host runs a newer shim` | The host is **ahead**: a newer safereach updated it and this agent's copy is the old one. Update the agent (`uvx safereach@latest install`) and restart it. Do not `shim-update` from the old version — it refuses to downgrade without `--force` |
 | `Claude Desktop: registered (0.5.0 — this is …)` | Desktop still launches the old version. See [Claude Desktop still on the old version](#claude-desktop-still-on-the-old-version) |
@@ -43,6 +45,20 @@ the network; `doctor` answers whether each one is reachable and hardened.
 | `Permission denied (publickey)` | Remote `~/.ssh` must be `700`, `authorized_keys` `600` |
 | `Too many authentication failures` | Add `IdentitiesOnly yes` to `~/.ssh/config` |
 | Agent reports a parse error | Something wrote to stdout, which carries JSON-RPC; check stderr |
+
+## The host's Python is too old
+
+The shim runs on the host's own `python3`, which must be 3.7 or newer. RHEL, Rocky and
+Alma 8 ship 3.6. Install a newer one beside it, as root on the host:
+
+```bash
+sudo dnf install -y python39
+sudo alternatives --set python3 /usr/bin/python3.9
+```
+
+The second line changes what `python3` means for every user on that host, so check what
+else calls it first. `dnf` itself is unaffected: it uses `/usr/libexec/platform-python`.
+Then run `safereach enroll <host>` again.
 
 ## Refused: fingerprint mismatch
 
