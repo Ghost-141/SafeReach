@@ -44,6 +44,12 @@ READ_ONLY_BINARIES = {
     "ls": "lists directories",
     "docker": "read-only subcommand paths; also enforced by the socket proxy",
     "curl": "GET/HEAD only, to allowlisted hosts",
+    "lscpu": "reports CPU topology",
+    "lsblk": "reports block devices; takes no device argument",
+    "vmstat": "reports activity counters; an interval must come with a count",
+    "iostat": "reports activity counters; an interval must come with a count",
+    "nvidia-smi": "queries only; resets, limits, modes, loops and --filename denied",
+    "getent": "host lookups only, of names in curl_targets; passwd/shadow denied",
     "kubectl": "read-only verbs; secrets denied as a resource; RBAC is the real control",
 }
 
@@ -70,6 +76,15 @@ DATA_POSITIONALS = {
     "du": "directory paths, prefix-restricted; reports sizes, never file contents",
     "df": "mount points only; reports free space, cannot name a file inside one",
     "curl": "a single URL, pinned to http/https and to this host's curl_targets list",
+    "vmstat": "an interval and a count, each a single digit from 1 to 5",
+    "iostat": "an interval and a count, each a single digit from 1 to 5",
+    "getent": "one host name, which must be in this host's curl_targets list",
+}
+
+#: Subcommand groups whose own name is a mutating verb, though the path under it is not.
+READ_ONLY_PATHS = {
+    ("kubectl", "rollout", "status"): "prints progress once; --watch=false is always sent",
+    ("kubectl", "rollout", "history"): "lists revisions; --revision is not permitted",
 }
 
 #: Flags named like output redirection that are not. Each needs a justification.
@@ -80,6 +95,8 @@ OUTPUT_FLAG_EXEMPTIONS = {
     "not a file; its value is enum-constrained",
     ("journalctl", "--output"): "journalctl --output selects a rendering, not a file; "
     "its value is enum-constrained",
+    ("lsblk", "-o"): "lsblk -o is a list of column NAMES to print, not a destination; "
+    "its value is regex-constrained to column names and commas",
     ("docker", "--output"): "docker --format-style rendering selector, enum-constrained",
 }
 
@@ -114,6 +131,8 @@ def test_no_subcommand_is_a_mutating_verb(spec: dict) -> None:
     offenders = []
     for binary, bspec in spec.items():
         for prefix in _subcommand_prefixes(bspec):
+            if (binary, *prefix) in READ_ONLY_PATHS:
+                continue
             for token in prefix:
                 if token.lower() in MUTATING_VERBS:
                     offenders.append(f"{binary} {' '.join(prefix)}")

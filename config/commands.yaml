@@ -195,7 +195,131 @@ ps:
     "-w": "wide output only matters for command lines, which are not shown"
     "-c": "scheduler output prints complete command lines"
 
+lscpu:
+  description: CPU model, cores, threads and NUMA layout
+  flags:
+    "-J": { alias: "--json", value: none }
+  positionals: { max: 0 }
+
+lsblk:
+  description: Block devices, filesystems and mount points
+  flags:
+    "-a": { alias: "--all", value: none }
+    "-b": { alias: "--bytes", value: none }
+    "-d": { alias: "--nodeps", value: none }
+    "-f": { alias: "--fs", value: none }
+    "-J": { alias: "--json", value: none }
+    "-m": { alias: "--perms", value: none }
+    "-p": { alias: "--paths", value: none }
+    "-t": { alias: "--topology", value: none }
+    # Column names only. A name lsblk does not know is an error, never something else.
+    "-o": { alias: "--output", value: { type: regex, pattern: '\+?[A-Za-z][A-Za-z%:\-]{0,15}(?:,[A-Za-z][A-Za-z%:\-]{0,15}){0,19}', hint: "column names, e.g. NAME,SIZE,TYPE,FSTYPE,FSUSE%,MOUNTPOINT,ROTA,MODEL" } }
+  positionals: { max: 0 }
+
+# vmstat and iostat print for ever when given an interval alone, so it is an interval and a
+# count or neither, and small enough together to finish inside the command timeout. The
+# first report of each covers the time since boot; only later ones show the present.
+vmstat:
+  description: Memory, swap, IO and CPU activity; `vmstat 1 5` samples every second, five times
+  flags:
+    "-a": { alias: "--active", value: none }
+    "-d": { alias: "--disk", value: none }
+    "-s": { alias: "--stats", value: none }
+    "-t": { alias: "--timestamp", value: none }
+    "-w": { alias: "--wide", value: none }
+    "-S": { alias: "--unit", value: { type: enum, choices: [k, K, m, M] } }
+  positionals: &interval_count
+    max: 2
+    counts: [0, 2]
+    pattern: '[1-5]'
+    hint: "give an interval and a count, each 1 to 5, e.g. `1 3`; an interval alone never ends"
+
+iostat:
+  description: CPU and per-disk IO; `iostat -x 1 3` for utilisation and latency (package sysstat)
+  flags:
+    "-c": { value: none }
+    "-d": { value: none }
+    "-h": { value: none }
+    "-k": { value: none }
+    "-m": { value: none }
+    "-t": { value: none }
+    "-x": { value: none }
+    "-y": { value: none }
+    "-z": { value: none }
+  positionals: *interval_count
+
+nvidia-smi:
+  description: >-
+    NVIDIA GPU memory, load, temperature and power. For processes use
+    --query-compute-apps=pid,used_memory and look the PIDs up with `ps -e -o pid,user,comm`
+  # LAYER 0 — the default table and `-q` list each process by a name taken from its command
+  # line, which can carry arguments. Bare `nvidia-smi` is answered with the query below, and
+  # process_name / name are not fields the process query knows.
+  bare_args:
+    - "--query-gpu=index,name,utilization.gpu,memory.used,memory.total,temperature.gpu,power.draw,pstate"
+    - "--format=csv"
+  force_when: { any_of: ["--query-gpu", "--query-compute-apps"], args: ["--format=csv"] }
+  flags:
+    "-L": { alias: "--list-gpus", value: none }
+    "-i": { alias: "--id", value: { type: regex, pattern: '[0-9]{1,2}(?:,[0-9]{1,2}){0,15}' } }
+    "--query-gpu":
+      attach: true
+      value:
+        type: regex
+        pattern: '[a-z][a-z0-9_.]{0,60}(?:,[a-z][a-z0-9_.]{0,60}){0,29}'
+        hint: >-
+          comma-separated fields, no spaces: index, name, utilization.gpu, utilization.memory,
+          memory.used, memory.free, memory.total, temperature.gpu, power.draw, power.limit,
+          pstate, clocks.sm, fan.speed, driver_version,
+          ecc.errors.uncorrected.volatile.total, clocks_throttle_reasons.active
+    "--query-compute-apps":
+      attach: true
+      value:
+        type: regex
+        pattern: '(?:pid|used_memory|used_gpu_memory|gpu_uuid|gpu_bus_id|gpu_name|timestamp)(?:,(?:pid|used_memory|used_gpu_memory|gpu_uuid|gpu_bus_id|gpu_name|timestamp)){0,6}'
+        hint: "fields: pid, used_memory, gpu_uuid, gpu_bus_id, gpu_name; process names are not available, use `ps -e -o pid,user,comm`"
+    "--format": { attach: true, value: { type: regex, pattern: 'csv(?:,noheader)?(?:,nounits)?' } }
+  positionals: { max: 0 }
+  deny_flags:
+    "-q": "the full report names processes by their command line; use --query-gpu"
+    "--query": "the full report names processes by their command line; use --query-gpu"
+    "-f": "--filename writes a file"
+    "--filename": "writes a file"
+    "-l": "--loop repeats forever and would hang the connection"
+    "--loop": "repeats forever and would hang the connection"
+    "-lms": "repeats forever and would hang the connection"
+    "--loop-ms": "repeats forever and would hang the connection"
+    "-r": "--gpu-reset resets the GPU"
+    "--gpu-reset": "resets the GPU"
+    "-pl": "changes the power limit"
+    "--power-limit": "changes the power limit"
+    "-pm": "changes persistence mode"
+    "--persistence-mode": "changes persistence mode"
+    "-c": "changes the compute mode"
+    "--compute-mode": "changes the compute mode"
+    "-mig": "changes the MIG mode"
+    "--multi-instance-gpu": "changes the MIG mode"
+
 # ---------------------------------- network ------------------------------------------
+
+# The lookup an application on this host would get: /etc/hosts, then its resolvers. Not
+# `dig`, which skips /etc/hosts and can be pointed at any server. Names are limited to the
+# ones in curl_targets, because a lookup of an arbitrary name is an outbound message.
+getent:
+  description: Resolve a host name as the host's own applications would (names in curl_targets only)
+  subcommands: [hosts, ahosts, ahostsv4, ahostsv6]
+  flags: {}
+  positionals:
+    max: 1
+    counts: [1]
+    hint: "name one host, e.g. `getent ahosts localhost`"
+    pattern: '[A-Za-z0-9][A-Za-z0-9._\-]{0,252}'
+    name_allowlist_from: curl_targets
+  deny_subcommands:
+    passwd: "lists accounts"
+    shadow: "exposes password hashes"
+    gshadow: "exposes password hashes"
+    group: "lists accounts"
 
 ss:
   description: Socket statistics — what is listening and what is connected
@@ -214,6 +338,10 @@ ss:
 ip:
   description: Network interfaces, addresses and routes
   subcommands: [addr, address, link, route, neigh, rule]
+  # ip takes its options before the object: `ip -br addr`. Either order is accepted here
+  # and always sent that way round.
+  leading_flags: { "-4": false, "-6": false, "-br": false, "-s": false }
+  flags_first: true
   flags:
     "-4": { value: none }
     "-6": { value: none }
@@ -445,6 +573,33 @@ docker:
     - path: [top]
     - path: [port]
     - path: [diff]
+    # What happened to containers recently, never a live stream: --until is always set and
+    # can only be in the past. Two things are pinned, because both leak in the raw output:
+    #   * the event types. exec_create/exec_start carry the full command line, and a health
+    #     check is an exec, so `mysqladmin -pSECRET ping` would be printed every 30 seconds;
+    #   * the format. The default prints every container label.
+    - path: [events]
+      force: ["--since", "1h", "--until", "0s", "--format", &events_format '{{.Time}} {{.Type}} {{.Action}} {{.Actor.Attributes.name}} image={{.Actor.Attributes.image}} exit={{.Actor.Attributes.exitCode}}']
+      force_unless:
+        flag: "--filter"
+        prefix: "event="
+        args: ["--filter", "event=start", "--filter", "event=die", "--filter", "event=stop",
+               "--filter", "event=kill", "--filter", "event=oom", "--filter", "event=restart",
+               "--filter", "event=create", "--filter", "event=destroy"]
+      flags:
+        "--since": { value: { type: regex, pattern: '[0-9]{1,4}[smh]|20[0-9]{2}-[0-9]{2}-[0-9]{2}(?:T[0-9]{2}:[0-9]{2}(?::[0-9]{2})?)?', hint: "how far back, e.g. 30m or 24h, or a date like 2026-01-31T08:00" } }
+        "--until": { value: { type: regex, pattern: '[0-9]{1,4}[smh]', hint: "how long ago to stop, e.g. 10m; 0s is now" } }
+        "--format": { value: { type: enum, choices: [*events_format] } }
+        "--filter":
+          repeatable: true
+          value:
+            type: regex
+            pattern: 'event=(?:start|die|stop|kill|oom|restart|create|destroy|pause|unpause|health_status)|(?:container|image)=[A-Za-z0-9][A-Za-z0-9_./:@\-]{0,127}'
+            hint: "container=NAME, image=NAME, or event= one of start, die, stop, kill, oom, restart, create, destroy, pause, unpause, health_status"
+      positionals: { max: 0 }
+    # Totals only: --verbose adds a container table with each COMMAND, passwords included.
+    - path: [system, df]
+      positionals: { max: 0 }
     - path: [images]
       rewrites: { "-a": "--all" }
       flags:
@@ -525,14 +680,12 @@ docker:
     pull: "fetches images from a registry"
     login: "handles registry credentials"
     logout: "handles registry credentials"
-    system: "prune is destructive"
     swarm: "mutates cluster state"
     service: "mutates cluster state"
     stack: "mutates cluster state"
     node: "mutates cluster state"
     secret: "exposes cluster secrets"
     config: "exposes cluster configuration"
-    events: "streams forever with no natural terminus"
     wait: "blocks until the container stops"
     config: "compose config renders every resolved secret inline; use `compose config --services`"
 
@@ -547,7 +700,7 @@ docker:
 # Docker API port is refused before the allowlist is consulted, however it is listed.
 
 curl:
-  description: Check whether an HTTP endpoint responds (GET/HEAD only)
+  description: Check whether an HTTP endpoint responds (GET/HEAD only); `curl -vI https://…` shows certificate expiry
   reject_at_values: true
   force_args:
     ["--silent", "--show-error", "--proto", "=http,https", "--max-time", "15"]
@@ -557,6 +710,9 @@ curl:
     "-s": { alias: "--silent", value: none }
     "-S": { alias: "--show-error", value: none }
     "-k": { alias: "--insecure", value: none }
+    # The TLS handshake, with the certificate's subject, issuer and expiry date. What it
+    # adds beyond --include is the request, which the agent wrote itself.
+    "-v": { alias: "--verbose", value: none }
     "-o": { alias: "--output", value: { type: enum, choices: ["/dev/null"] } }
     "-w": { alias: "--write-out", value: { type: regex, pattern: '[A-Za-z0-9 _:.%{}\\n\-]{1,200}' } }
     "-H": { alias: "--header", value: { type: regex, pattern: '[A-Za-z0-9\-]{1,40}: [^@\r\n]{1,200}' } }
@@ -616,9 +772,13 @@ curl:
 
 kubectl:
   description: Inspect Kubernetes resources (read-only)
+  # Short flags have one meaning per subcommand only through `rewrites` below. Never -f:
+  # it is --follow on logs and --filename elsewhere.
   short_flags: forbidden
+  leading_flags: { "-n": true, "--namespace": true, "-A": false, "--all-namespaces": false }
   subcommand_paths:
     - path: [get]
+      rewrites: { "-n": "--namespace", "-A": "--all-namespaces", "-o": "--output", "-l": "--selector" }
       flags:
         "--namespace": { value: { type: regex, pattern: '[a-z0-9][a-z0-9\-]{0,62}' } }
         "--all-namespaces": none
@@ -629,6 +789,7 @@ kubectl:
         "--sort-by": { value: { type: regex, pattern: '[A-Za-z0-9._\[\]{}\-]{1,64}' } }
         "--show-labels": none
     - path: [describe]
+      rewrites: { "-n": "--namespace", "-l": "--selector" }
       flags:
         "--namespace": { value: { type: regex, pattern: '[a-z0-9][a-z0-9\-]{0,62}' } }
         "--selector": { value: { type: regex, pattern: '[A-Za-z0-9._/=,\-]{1,128}' } }
@@ -648,6 +809,7 @@ kubectl:
           configmaps: "describe prints every ConfigMap value in full; use `get configmaps` for names"
           configmap: "describe prints every ConfigMap value in full; use `get configmaps` for names"
     - path: [logs]
+      rewrites: { "-n": "--namespace", "-c": "--container", "-p": "--previous" }
       force: ["--tail", "500"]
       flags:
         "--namespace": { value: { type: regex, pattern: '[a-z0-9][a-z0-9\-]{0,62}' } }
@@ -657,7 +819,21 @@ kubectl:
         "--previous": none
         "--timestamps": none
         "--all-containers": none
+    # Progress and past revisions of a deployment. `--watch=false` is always sent: status
+    # otherwise waits for the rollout to finish. No --revision on history: it prints the pod
+    # template, env values and all. `rollout restart|undo|pause|resume` have no path here.
+    - path: [rollout, status]
+      rewrites: { "-n": "--namespace" }
+      force: ["--watch=false"]
+      flags:
+        "--namespace": { value: { type: regex, pattern: '[a-z0-9][a-z0-9\-]{0,62}' } }
+        "--watch": { attach: true, value: { type: enum, choices: ["false"] } }
+    - path: [rollout, history]
+      rewrites: { "-n": "--namespace" }
+      flags:
+        "--namespace": { value: { type: regex, pattern: '[a-z0-9][a-z0-9\-]{0,62}' } }
     - path: [top, pod]
+      rewrites: { "-n": "--namespace", "-A": "--all-namespaces" }
       flags:
         "--namespace": { value: { type: regex, pattern: '[a-z0-9][a-z0-9\-]{0,62}' } }
         "--all-namespaces": none
@@ -701,7 +877,6 @@ kubectl:
     replace: "mutates resources"
     delete: "deletes resources"
     scale: "changes replica counts"
-    rollout: "mutates deployments"
     drain: "evicts pods from a node"
     cordon: "changes node scheduling"
     uncordon: "changes node scheduling"

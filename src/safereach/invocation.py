@@ -18,7 +18,7 @@ __all__ = ["in_uv_cache", "is_ephemeral", "runnable"]
 
 _COMMANDS = (
     "curl|discover|doctor|enroll|hosts|init|install|logs|provision|rename|"
-    "shim-build|shim-update|unenroll|uninstall|validate"
+    "shim-build|shim-update|tools|unenroll|uninstall|validate"
 )
 _SHORT = re.compile(rf"(?<![\w@/.=-])(?<!uvx )(?<!-m )safereach (?=(?:{_COMMANDS})\b)")
 

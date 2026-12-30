@@ -4,6 +4,41 @@ All notable changes, newest first. Versions are PyPI releases; each is tagged `v
 Every entry says what a user has to do on upgrade, because a shim fingerprint change
 refuses every host until `safereach shim-update --all` runs.
 
+## 0.6.0 — more diagnostics, and a command to choose them
+
+The shim fingerprint **changes** (`d802528869b7` → `de741ebd66bb`), so **every host needs the new
+shim**. `install` updates the agents and then the hosts:
+
+```bash
+# quit Claude Desktop first (⌘Q), or it may write its old config back
+uvx --refresh safereach@0.6.0 install
+uvx safereach@0.6.0 tools add --all defaults    # permit the new tools on existing hosts
+uvx safereach@0.6.0 tools add <host> kubectl    # optional: only where you want it
+```
+
+Then restart your agents. An existing host keeps its list of permitted commands until you
+change it. For `docker system df` on a hardened host, also re-run `enroll <host> --hardened`.
+
+- **`safereach tools` chooses what the agent may run on a host**: `tools <host>` lists,
+  `tools add` and `tools remove` change the host's policy and `hosts.yaml` together. Until
+  now `kubectl` was supported but there was no working way to turn it on, and a refusal did
+  not say so.
+- **Re-enrolling keeps that list.** It was reset to the default in `hosts.yaml`, so a tool
+  added by hand was refused again.
+- **New tools, on by default for new hosts**: `nvidia-smi`, `vmstat`, `iostat`, `lsblk`,
+  `lscpu` and `getent`; `nproc` and `hostnamectl` are now on by default as well.
+  `nvidia-smi` never shows process names, which can carry arguments. `vmstat` and `iostat`
+  need a count with an interval, so they always finish.
+- **kubectl: `rollout status` and `rollout history`**, and the usual short flags `-n`, `-A`,
+  `-o`, `-l`, `-c` and `-p`, also before the subcommand (`kubectl -n prod get pods`).
+  `rollout restart` and `undo`, secrets and `-o yaml` stay refused.
+- **`docker events`**, for the last hour unless told otherwise, never live. Exec events and
+  labels are left out because they carry passwords. **`docker system df`** for disk use.
+- **`ip -br addr` works.** The other order was accepted, but `ip` itself rejects it, so no
+  form of these options worked; both orders now do.
+- **DNS**: `getent ahosts <name>`, for names in the host's curl targets.
+- **TLS expiry**: `curl -vI https://…` shows the certificate's dates.
+
 ## 0.5.7 — `enroll` checks the host's Python first
 
 The shim fingerprint is **unchanged**, so hosts already on the 0.5.5 shim need nothing.

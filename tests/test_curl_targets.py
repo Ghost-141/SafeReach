@@ -237,5 +237,7 @@ def test_reenrolment_keeps_targets_in_both_places_even_after_a_rename(tmp_path: 
         log_paths=[],
         sources={},
         curl_targets=kept,
+        allow=["df", "kubectl"],
     )
     assert yaml.safe_load("\n".join(["hosts:", *block]))["hosts"]["app"]["curl_targets"] == kept
+    assert "    allow: [df, kubectl]" in block

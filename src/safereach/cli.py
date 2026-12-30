@@ -53,6 +53,7 @@ from .validator import (
     check_log_dir,
     check_log_source,
     docker_host_deny_targets,
+    effective_allow,
     render,
     validate,
 )
@@ -490,6 +491,14 @@ DEFAULT_ALLOW = [
     "ls",
     "docker",
     "curl",
+    "nproc",
+    "lscpu",
+    "lsblk",
+    "vmstat",
+    "iostat",
+    "nvidia-smi",
+    "hostnamectl",
+    "getent",
 ]
 
 
@@ -748,7 +757,7 @@ if docker run -d --name safereach-docker-proxy --restart unless-stopped \
     -e BIND_CONFIG="unix@$SOCK mode 660 uid 0 gid $DIAG_GID" \
     -e CONTAINERS=1 -e IMAGES=1 -e NETWORKS=1 -e VOLUMES=1 -e INFO=1 -e VERSION=1 \
     -e POST={post} -e EXEC={exec_flag} -e BUILD=0 -e COMMIT=0 -e CONFIGS=0 -e SECRETS=0 \
-    -e SERVICES=0 -e SWARM=0 -e SYSTEM=0 -e TASKS=0 -e NODES=0 -e PLUGINS=0 \
+    -e SERVICES=0 -e SWARM=0 -e SYSTEM=1 -e TASKS=0 -e NODES=0 -e PLUGINS=0 \
     -v /var/run/docker.sock:/var/run/docker.sock:ro \
     -v "$SOCK_DIR":"$SOCK_DIR" \
     "$IMAGE" >/dev/null 2>&1; then
@@ -768,7 +777,7 @@ if [ "$MODE" = "tcp" ]; then
         -p 127.0.0.1:{proxy_port}:2375 \
         -e CONTAINERS=1 -e IMAGES=1 -e NETWORKS=1 -e VOLUMES=1 -e INFO=1 -e VERSION=1 \
         -e POST={post} -e EXEC={exec_flag} -e BUILD=0 -e COMMIT=0 -e CONFIGS=0 -e SECRETS=0 \
-        -e SERVICES=0 -e SWARM=0 -e SYSTEM=0 -e TASKS=0 -e NODES=0 -e PLUGINS=0 \
+        -e SERVICES=0 -e SWARM=0 -e SYSTEM=1 -e TASKS=0 -e NODES=0 -e PLUGINS=0 \
         -v /var/run/docker.sock:/var/run/docker.sock:ro \
         "$IMAGE" >/dev/null
     sleep 2
@@ -1053,6 +1062,21 @@ def _existing_curl_targets(settings: Settings | None, alias: str) -> list[str]:
     return list(host.curl_targets) if host else list(DEFAULT_CURL_TARGETS)
 
 
+def _existing_allow(settings: Settings | None, alias: str) -> list[str]:
+    """The tools the agent may run on the host, for its policy and its hosts.yaml entry.
+
+    Both from here, as for curl targets: re-enrolling sent the operator's list to the host
+    and wrote the default to hosts.yaml, so a tool added by hand (`kubectl`) was refused
+    by this side from then on.
+    """
+    host = _existing_host(settings, alias)
+    return list(host.allow) if host and host.allow else list(DEFAULT_ALLOW)
+
+
+def _allow_line(tools: list[str]) -> str:
+    return f"    allow: [{', '.join(tools)}]"
+
+
 def _choose_log_sources(
     alias: str,
     ssh_argv: list[str],
@@ -1265,7 +1289,7 @@ def _enroll_one(
     say(f"   {alias}: looking for secrets to mask in .env files (names and hashes only)…")
     host_cfg = settings.hosts.get(alias) if settings else None
     conf = {
-        "allow": sorted(host_cfg.allow) if host_cfg and host_cfg.allow else list(DEFAULT_ALLOW),
+        "allow": _existing_allow(settings, alias),
         "curl_targets": _existing_curl_targets(settings, alias),
         "deny_paths": list(DEFAULT_DENY_PATHS),
         "secret_env_keys": _discover_env_keys(alias),
@@ -1517,7 +1541,7 @@ def _enroll_hardened(
 
     host_cfg = settings.hosts.get(alias) if settings else None
     conf = {
-        "allow": sorted(host_cfg.allow) if host_cfg and host_cfg.allow else list(DEFAULT_ALLOW),
+        "allow": _existing_allow(settings, alias),
         "curl_targets": _existing_curl_targets(settings, alias),
         "deny_paths": list(DEFAULT_DENY_PATHS),
         "secret_env_keys": env_keys,
@@ -1967,6 +1991,7 @@ def _cmd_enroll(args: argparse.Namespace) -> int:
                     log_paths=log_paths.get(alias) or [],
                     sources=log_sources.get(alias) or {},
                     curl_targets=_existing_curl_targets(settings, alias),
+                    allow=_existing_allow(settings, alias),
                 ),
             )
         )
@@ -2001,6 +2026,7 @@ def _host_block(
     log_paths: list[str],
     sources: dict[str, dict[str, str]],
     curl_targets: list[str],
+    allow: list[str],
 ) -> list[str]:
     """One host's hosts.yaml block, without line ends."""
     alias = host["alias"]
@@ -2026,7 +2052,7 @@ def _host_block(
         *connection,
         f"    key: {KEY_PATH}",
         f'    description: "{host["description"]}"',
-        f"    allow: [{', '.join(DEFAULT_ALLOW)}]",
+        _allow_line(allow),
         curltargets.yaml_line(curl_targets),
         *([f"    elevated: [{', '.join(elevated)}]"] if elevated else []),
         *([f"    log_paths: [{', '.join(log_paths)}]"] if log_paths else []),
@@ -3270,6 +3296,109 @@ def _curl(args: argparse.Namespace) -> int:
     return 0
 
 
+_TOOLS_ACTIONS = ("list", "add", "remove")
+_TOOLS_USAGE = "usage: safereach tools HOST | tools add|remove HOST TOOL… | tools add --all TOOL…"
+
+
+def cmd_tools(args: argparse.Namespace) -> int:
+    try:
+        return _tools(args)
+    finally:
+        sudo.forget_all()
+
+
+def _tools(args: argparse.Namespace) -> int:
+    # `--all` takes words only because argparse will not read positionals on both sides of it.
+    every = args.all is not None
+    words = [*args.words, *(args.all or [])]
+    action = words.pop(0) if words and words[0] in _TOOLS_ACTIONS else "list"
+    editing = action in ("add", "remove")
+    alias = None if every or not words else words.pop(0)
+    if (alias is None and not every) or editing != bool(words):
+        say(f"{BAD} {_TOOLS_USAGE}")
+        return 2
+    try:
+        settings = load_settings(args.config)
+        hosts = list(settings.hosts.values()) if alias is None else [settings.host(alias)]
+    except (FileNotFoundError, ValueError, KeyError) as exc:
+        say(f"{BAD} {exc}")
+        return 1
+
+    spec = load_command_spec()
+    if not editing:
+        for host in hosts:
+            allowed = effective_allow(host.allow or DEFAULT_ALLOW)
+            say(f"{host.alias} permits: {', '.join(sorted(allowed & set(spec)))}")
+            say(f"   can be added: {', '.join(sorted(set(spec) - allowed)) or 'nothing'}")
+        return 0
+
+    wanted = [t for w in words for t in (DEFAULT_ALLOW if w == "defaults" else [w])]
+    unknown = [t for t in wanted if t not in spec]
+    if unknown:
+        say(f"{BAD} safereach has no rules for {', '.join(unknown)}, so it cannot be permitted")
+        say(f"   it knows: {', '.join(sorted(spec))}")
+        return 2
+    failed = [h.alias for h in hosts if not _edit_tools(settings, h, action, wanted, args)]
+    if failed and len(hosts) > 1:
+        say(f"{BAD} not changed: {', '.join(failed)}")
+    if "kubectl" in wanted and action == "add" and len(failed) < len(hosts):
+        say(
+            "   kubectl uses ~/.kube/config of the account safereach connects as. Give it one "
+            "whose role cannot read secrets: that role is the real limit, not this list."
+        )
+    return 1 if failed else 0
+
+
+def _edit_tools(
+    settings: Settings, host: HostConfig, action: str, wanted: list[str], args: argparse.Namespace
+) -> bool:
+    """Change one host's tool list, on the host first and then in hosts.yaml."""
+    alias, current = host.alias, list(host.allow or DEFAULT_ALLOW)
+    if action == "add":
+        tools = current + [t for t in dict.fromkeys(wanted) if t not in current]
+    else:
+        # `grep` implies `zgrep`, so removing one alone would change nothing.
+        kept = [t for t in current if t not in wanted]
+        implied = sorted(effective_allow(kept) & set(wanted))
+        if implied:
+            say(f"{BAD} {alias}: {', '.join(implied)} comes with grep; remove grep as well")
+            return False
+        tools = kept
+        if not tools:
+            say(f"{BAD} {alias}: that would leave no tools; use `safereach unenroll {alias}`")
+            return False
+    if tools == current and host.allow:
+        say(f"{OK} {alias}: tools unchanged")
+        return True
+
+    # As for curl: settle the hosts.yaml edit before touching the host.
+    path = settings.source_path or DEFAULT_CONFIG_PATH
+    key = next(k for k, h in settings.hosts.items() if h is host)
+    try:
+        text = hostsfile.set_field(
+            path.read_text(encoding="utf-8"), key, "allow", _allow_line(tools)
+        )
+    except RuntimeError as exc:
+        say(f"{BAD} {exc}")
+        return False
+    if host.shim_required(settings.defaults):
+        ssh_argv = _admin_ssh_argv(host, alias, args)
+        res = _host_policy_request(alias, ssh_argv, "tools", {"allow": tools}, args)
+        if res is None:
+            return False
+        lost = [t for t in res.get("previous") or [] if t not in current and t not in tools]
+        if lost:
+            say(
+                f"{WARN} {alias}: the host also permitted {', '.join(lost)}, which hosts.yaml did "
+                "not list; it no longer does"
+            )
+    hostsfile.backup(path)
+    hostsfile.atomic_write(path, text)
+    say(f"{OK} {alias}: the agent may now run {', '.join(sorted(tools))}; hosts.yaml updated")
+    say("   Running agents see this after a restart.")
+    return True
+
+
 # --------------------------------------------------------------------------------------
 # provision / shim-update
 # --------------------------------------------------------------------------------------
@@ -3828,6 +3957,9 @@ COMMAND_GROUPS: list[tuple[str, list[tuple[str, str]]]] = [
             ("provision", "create a dedicated unprivileged account on a host"),
             ("rename", "give a host a friendlier name (local, no re-enrol)"),
             ("unenroll", "take a host out: remove everything enrolment installed"),
+            ("tools", "choose which commands the agent may run on a host"),
+            ("logs", "choose which logs the agent may read on a host"),
+            ("curl", "choose which ports the agent may curl on a host"),
             ("shim-update", "redeploy the remote validator after a spec change"),
             ("shim-build", "write the remote validator to a file, no deploy"),
         ],
@@ -4173,6 +4305,34 @@ def build_parser() -> argparse.ArgumentParser:
         help="account with sudo, used as admin@hostname when no alias resolves to the host",
     )
     p.set_defaults(func=cmd_curl)
+
+    p = sub.add_parser(
+        "tools",
+        help="which commands the agent may run on a host: list, add, remove",
+        description="safereach tools HOST | tools add HOST TOOL … | tools remove HOST TOOL … | "
+        "tools add --all TOOL …\n\n`defaults` as a TOOL means everything a new host gets.",
+    )
+    p.add_argument("words", nargs="*", metavar="[ACTION] HOST [TOOL …]")
+    p.add_argument(
+        "--all",
+        nargs="*",
+        metavar="TOOL",
+        help="every host in hosts.yaml; give no HOST",
+    )
+    p.add_argument(
+        "--sudo-password-stdin",
+        action="store_true",
+        help="a hardened host whose sudo needs a password: read it from the first line of stdin",
+    )
+    p.add_argument(
+        "--via", metavar="SSH_ALIAS", help="ssh_config alias with admin access to the host"
+    )
+    p.add_argument(
+        "--admin-user",
+        default=os.environ.get("USER", "root"),
+        help="account with sudo, used as admin@hostname when no alias resolves to the host",
+    )
+    p.set_defaults(func=cmd_tools)
 
     p = sub.add_parser("validate", help="check a command against the allowlist, offline")
     p.add_argument("command")

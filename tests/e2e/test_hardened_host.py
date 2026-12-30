@@ -20,6 +20,7 @@ import json
 import os
 import shlex
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -518,6 +519,66 @@ def test_curl_scan_add_and_remove_change_what_the_host_permits(
 
     host.safereach("curl", "remove", host.alias, "3080")
     assert _run(host, enrolled, url).returncode == 92
+
+
+# --------------------------------------------------------------------------------------
+# 0.6.0: more tools, and `safereach tools`
+# --------------------------------------------------------------------------------------
+
+
+def test_new_diagnostics_run_on_the_host(host: rig.Host, enrolled: dict[str, str]) -> None:
+    for command, expect in {
+        "ip -br addr": "127.0.0.1",
+        "ip addr -br": "127.0.0.1",
+        "lscpu": "Architecture",
+        "lsblk -o NAME,SIZE,TYPE": "NAME",
+        "vmstat 1 2": "swpd",
+        "nproc": "",
+        "getent ahosts localhost": "STREAM",
+        "docker system df": "Images",
+    }.items():
+        proc = _run(host, enrolled, command)
+        assert proc.returncode == 0, (command, proc.stderr)
+        assert expect in proc.stdout, (command, proc.stdout)
+    proc = _run(host, enrolled, "nvidia-smi")
+    assert "is not installed on this host" in proc.stderr
+
+
+def test_docker_events_show_restarts_but_not_exec_commands_or_labels(
+    host: rig.Host, enrolled: dict[str, str]
+) -> None:
+    image = host.exec("docker", "inspect", "-f", "{{.Config.Image}}", "app").strip()
+    host.exec(
+        "docker", "run", "-d", "--name", "sr-events", "--label", "auth=LABELSECRET",
+        "--entrypoint", "sleep", image, "300",
+    )  # fmt: skip
+    try:
+        host.exec("docker", "exec", "sr-events", "sh", "-c", "echo EXECSECRET")
+        host.exec("docker", "kill", "sr-events")
+        time.sleep(1.5)  # --until 0s is "now" cut to the second
+        raw = host.exec("docker", "events", "--since", "5m", "--until", "0s")
+        assert "EXECSECRET" in raw and "LABELSECRET" in raw, "the raw output has both"
+        proc = _run(host, enrolled, "docker events --since 5m --filter container=sr-events")
+        assert proc.returncode == 0, proc.stderr
+        assert " start sr-events " in proc.stdout and " die sr-events " in proc.stdout
+        assert "SECRET" not in proc.stdout + proc.stderr and "exec_" not in proc.stdout
+    finally:
+        host.exec("docker", "rm", "-f", "sr-events", check=False)
+
+
+def test_tools_add_and_remove_change_what_the_host_permits(
+    host: rig.Host, enrolled: dict[str, str]
+) -> None:
+    before = host.exec("stat", "-c", "%U:%G:%a", "/etc/safereach/config.json")
+    proc = _run(host, enrolled, "kubectl get pods")
+    assert proc.returncode == 92 and "tools add <host> kubectl" in proc.stderr
+    host.safereach("tools", "add", host.alias, "kubectl")
+    proc = _run(host, enrolled, "kubectl get pods")
+    assert "is not installed on this host" in proc.stderr, "permitted now, merely absent"
+    assert host.exec("stat", "-c", "%U:%G:%a", "/etc/safereach/config.json") == before
+    assert "kubectl" in host.safereach("tools", host.alias).stderr.split("can be added")[0]
+    host.safereach("tools", "remove", host.alias, "kubectl")
+    assert _run(host, enrolled, "kubectl get pods").returncode == 92
 
 
 # --------------------------------------------------------------------------------------

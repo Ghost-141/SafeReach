@@ -29,13 +29,14 @@ def test_this_release_is_listed_with_its_fingerprint() -> None:
     )
 
 
-def test_fingerprint_pinned_for_0_5_5() -> None:
-    """0.5.5 widens the allowlist (`docker ps --format`, rewritten spellings): a new shim.
+def test_fingerprint_pinned_for_0_6_0() -> None:
+    """0.6.0 widens the allowlist (GPU, disk and CPU tools, kubectl rollout): a new shim.
 
     Pinned so a spec edit that moves the fingerprint again is a deliberate release step,
     not a surprise every host discovers by being refused. Earlier releases keep theirs.
     """
-    assert CURRENT == KNOWN_FINGERPRINTS["0.5.5"] == "d802528869b7"
+    assert CURRENT == KNOWN_FINGERPRINTS["0.6.0"] == "de741ebd66bb"
+    assert KNOWN_FINGERPRINTS["0.5.5"] == KNOWN_FINGERPRINTS["0.5.7"] == "d802528869b7"
     assert KNOWN_FINGERPRINTS["0.5.4"] == "26ae903f0aab"
     assert KNOWN_FINGERPRINTS["0.5.2"] == KNOWN_FINGERPRINTS["0.5.3"] == "1e1bfc69aca4"
 

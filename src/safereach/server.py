@@ -527,6 +527,11 @@ def _hint(host: HostConfig, argv: list[str], result: ExecResult) -> str | None:
             "This unit wrote nothing to the journal in that window. Services run under "
             "PM2, supervisor or a container usually log to files instead — try " + where
         )
+    if argv[:3] == ["docker", "system", "df"] and "403" in err:
+        return (
+            "This host's Docker proxy predates `docker system df`. The operator renews it with "
+            "`safereach enroll <host> --hardened`; `docker images` and `docker ps --size` work now."
+        )
     if binary == "dmesg" and result.exit_code != 0 and "not permitted" in err:
         return (
             "The kernel log is restricted for this account (kernel.dmesg_restrict). "
