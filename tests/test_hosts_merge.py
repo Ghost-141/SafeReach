@@ -64,6 +64,7 @@ def stub_remote(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
     monkeypatch.setattr(cli, "KEY_PATH", tmp_path / "keys" / "id_ed25519_safereach")
     monkeypatch.setattr("sys.stdin.isatty", lambda: False)
     monkeypatch.setattr(cli, "_next_steps_after_enroll", lambda *a, **k: None)
+    monkeypatch.setattr(cli, "_host_python_ok", lambda *a, **k: True)
     monkeypatch.setattr(cli, "_host_policy_sources", lambda *a, **k: None)
     monkeypatch.setattr(cli.sudo, "passwordless", lambda argv: True)
 

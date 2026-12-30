@@ -20,8 +20,8 @@ or reach a host it wasn't granted.
 ## Quick start
 
 ```bash
-uvx safereach@0.5.6 enroll --all      # set up every server you can already ssh to
-uvx safereach@0.5.6 install           # register with your agents
+uvx safereach@0.5.7 enroll --all      # set up every server you can already ssh to
+uvx safereach@0.5.7 install           # register with your agents
 ```
 
 Two commands. **No sudo required, no config file to edit, nothing installed globally.**
@@ -78,7 +78,7 @@ changes are made unreachable: [SECURITY.md](SECURITY.md).
 | Where | Needs |
 |---|---|
 | Your machine (runs the MCP server) | Python 3.11+, OpenSSH client, `uv` or `pipx`. Linux and macOS tested; Windows via WSL. |
-| Each managed host | Any Python 3, OpenSSH server. For `--hardened`: `sudo`, `systemd`, and Docker if you want container diagnostics. Debian/Ubuntu and RHEL-family tested. |
+| Each managed host | Python 3.7+ as `python3`, OpenSSH server. For `--hardened`: `sudo`, `systemd`, and Docker if you want container diagnostics. Debian/Ubuntu and RHEL-family tested. RHEL, Rocky and Alma 8 ship Python 3.6: [install a newer one first](docs/troubleshooting.md#the-hosts-python-is-too-old). |
 | The agent | Anything that speaks MCP over stdio: Claude Code, Claude Desktop, Codex, Cursor, Windsurf, VS Code, Zed, Gemini CLI. `safereach install` registers with each. |
 
 Nothing is installed on a managed host beyond one stdlib-only Python file and, in hardened
@@ -87,7 +87,7 @@ mode, one container.
 ### Recommended — `uvx`, pinned
 
 ```bash
-uvx safereach@0.5.6 --help
+uvx safereach@0.5.7 --help
 ```
 
 Nothing installed globally, and it is the one launch form that works identically for every
@@ -103,7 +103,7 @@ recommended.
 ### Alternative — a persistent install
 
 ```bash
-uv tool install safereach==0.5.6
+uv tool install safereach==0.5.7
 ```
 
 To work from a checkout, see [CONTRIBUTING.md](CONTRIBUTING.md#development-setup).
@@ -275,7 +275,7 @@ short form.
 Coming from 0.4.0: `install`, then `safereach doctor --fix` — it updates the shim on
 every stale host, plain or hardened, and checks each one with the enrolled key. Then
 `safereach logs scan <host>` to pick each host's log sources. Coming from 0.1.1? Go
-straight to 0.5.6 and run all three. Until the new shim is on a host, a
+straight to 0.5.7 and run all three. Until the new shim is on a host, a
 host on the old rules is **refused**, with a message naming the fingerprints — a host
 quietly running an older, looser allowlist is the failure mode this tool exists to
 prevent. Enrolment is idempotent, so re-running it is always safe.

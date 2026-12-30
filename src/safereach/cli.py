@@ -30,6 +30,7 @@ from pathlib import Path
 from typing import Any
 
 import yaml
+from rich.markup import escape
 
 from . import __version__, curltargets, fingerprints, hostsfile, logsources, naming, shimbuild, sudo
 from .audit import AuditLog
@@ -917,6 +918,73 @@ def _ensure_local_key() -> Path:
     return KEY_PATH
 
 
+#: The oldest python3 the shim starts on: `from __future__ import annotations` is 3.7.
+MIN_HOST_PYTHON = (3, 7)
+PYTHON_MARK = "SAFEREACH_PYTHON="
+#: Runs on any Python 3 (and 2), or it could not report the versions it exists to refuse.
+PYTHON_PROBE = (
+    "python3 -c 'import sys; "
+    f'sys.stdout.write("{PYTHON_MARK}%d.%d.%d\\n" % sys.version_info[:3])\''
+)
+#: The hardened shim runs as the diag account, which has none of the operator's own PATH.
+SYSTEM_PATH = "/usr/local/bin:/usr/bin:/bin"
+
+
+def _host_python_ok(alias: str, ssh_argv: list[str], *, system: bool = False) -> bool:
+    """Whether the host's python3 can run the shim. Asked before anything is changed there.
+
+    Without this, enrolment on RHEL 8 (python3 is 3.6) installed the shim and the key line
+    and only then failed, on a SyntaxError. Anything but a clear yes is a no: a host that
+    cannot answer this cannot run the shim either.
+    """
+    need = ".".join(map(str, MIN_HOST_PYTHON))
+    command = f"env PATH={SYSTEM_PATH} {PYTHON_PROBE}" if system else PYTHON_PROBE
+    say(f"   {alias}: connecting and checking the host's Python version…")
+    try:
+        proc = subprocess.run(
+            [*ssh_argv, command],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        say(f"{BAD} {alias}: no answer within 60s. Nothing was changed on the host.")
+        return False
+    # Searched for, not taken as the whole output: a shell startup file may print too.
+    found = re.search(rf"{PYTHON_MARK}(\d+)\.(\d+)\.(\d+)", proc.stdout)
+    if found:
+        version = tuple(map(int, found.groups()))
+        if version[:2] >= MIN_HOST_PYTHON:
+            return True
+        say(
+            f"{BAD} {alias}: python3 on this host is {'.'.join(found.groups())}, and SafeReach "
+            f"needs {need} or newer there. Nothing was changed on the host."
+        )
+    elif proc.returncode == 255:  # ssh's own failures, as opposed to the command's
+        detail = (proc.stderr or "").strip().splitlines()[-1:] or ["ssh failed"]
+        say(f"{BAD} {alias}: cannot connect ({escape(detail[0])})")
+        return False
+    elif proc.returncode == 127:
+        say(
+            f"{BAD} {alias}: python3 not found on this host, and SafeReach needs {need} or "
+            "newer there. Nothing was changed on the host."
+        )
+    else:
+        detail = (proc.stderr or proc.stdout or "").strip().splitlines()[-1:] or ["no output"]
+        say(
+            f"{BAD} {alias}: could not read the host's Python version "
+            f"({escape(detail[0][-160:])}). Nothing was changed on the host."
+        )
+        return False
+    say("   Install a newer Python 3 and make it the default `python3`. On RHEL, Rocky or Alma 8:")
+    say("     sudo dnf install -y python39")
+    say("     sudo alternatives --set python3 /usr/bin/python3.9")
+    say("   The second line changes python3 for every user, so check what else uses it first.")
+    return False
+
+
 def _remote_tmpdir(ssh_argv: list[str]) -> str | None:
     """A fresh private directory on the host for this enrolment's uploads.
 
@@ -1173,6 +1241,7 @@ def _enroll_one(
 
     # $HOME is not expanded inside command=, so the absolute path has to be resolved on
     # the host before the entry is written. One extra round trip, no guessing.
+    say(f"   {alias}: checking the account it will run under…")
     probe = subprocess.run(
         [*ssh_command(), "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", alias, HOME_PROBE],
         capture_output=True,
@@ -1193,6 +1262,7 @@ def _enroll_one(
 
     entry = authkey.format(shim=f"{remote_home}/.local/bin/safereach-shim", pub=pub)
 
+    say(f"   {alias}: looking for secrets to mask in .env files (names and hashes only)…")
     host_cfg = settings.hosts.get(alias) if settings else None
     conf = {
         "allow": sorted(host_cfg.allow) if host_cfg and host_cfg.allow else list(DEFAULT_ALLOW),
@@ -1225,6 +1295,7 @@ def _enroll_one(
         conf_path = Path(fh.name)
 
     try:
+        say(f"   {alias}: uploading the shim and its policy…")
         upload_dir = _remote_tmpdir([*ssh_command(), "-o", "BatchMode=yes", alias])
         if upload_dir is None:
             say(f"{BAD} {alias}: could not create a temporary directory on the host")
@@ -1239,6 +1310,7 @@ def _enroll_one(
         script = ENROLL_SCRIPT.format(
             strip=_strip_markers_sh('"$HOME/.ssh/.ak.new"'), authkey=entry, upload_dir=upload_dir
         )
+        say(f"   {alias}: installing the shim and the restricted key…")
         run = subprocess.run(
             [*ssh_command(), "-o", "BatchMode=yes", alias, "bash -s"],
             input=script,
@@ -1300,6 +1372,7 @@ def _enroll_one(
             check=False,
         )
 
+    say(f"   {alias}: checking that the new key works and can run nothing else…")
     verify = restricted_ssh("@ping")
     if verify.returncode != 0:
         say(f"{BAD} {alias}: enrolled key does not work: {(verify.stderr or '').strip()}")
@@ -1385,7 +1458,7 @@ def _enroll_hardened(
     resolved = discovery.resolve_alias(alias)
     pub = Path(str(KEY_PATH) + ".pub").read_text(encoding="utf-8").strip()
 
-    say(f"   {alias}: creating unprivileged user {diag_user!r} (needs sudo on the host)")
+    say(f"   {alias}: will create unprivileged user {diag_user!r} (needs sudo on the host)")
 
     proxy_ok = False
     if allow_exec:
@@ -1395,6 +1468,7 @@ def _enroll_hardened(
             "        The command allowlist remains the control; the proxy no longer is."
         )
     proxy_docker_host: str | None = None
+    say(f"   {alias}: setting up the read-only docker proxy, if docker is installed…")
     proxy = sudo.run(
         # The script is delivered on stdin (after the sudo password, when one is held).
         [*ssh_command(), "-o", "BatchMode=yes", alias],
@@ -1429,6 +1503,7 @@ def _enroll_hardened(
     else:
         say(f"{WARN} {alias}: docker proxy not started ({(proxy.stderr or '').strip()[:80]})")
 
+    say(f"   {alias}: looking for secrets to mask in .env files (names and hashes only)…")
     env_keys = _discover_env_keys(alias)
     if env_keys:
         say(f"   {alias}: learned {len(env_keys)} config variable names to mask (names only)")
@@ -1466,6 +1541,7 @@ def _enroll_hardened(
         fh.write(json.dumps(conf, indent=2))
         conf_path = Path(fh.name)
     try:
+        say(f"   {alias}: uploading the shim and its policy…")
         upload_dir = _remote_tmpdir([*ssh_command(), "-o", "BatchMode=yes", alias])
         if upload_dir is None:
             say(f"{BAD} {alias}: could not create a temporary directory on the host")
@@ -1489,6 +1565,7 @@ def _enroll_hardened(
             sshd_match=SSHD_MATCH_SNIPPET,
             upload_dir=upload_dir,
         )
+        say(f"   {alias}: installing the shim, the account and the restricted key…")
         run = sudo.run([*ssh_command(), "-o", "BatchMode=yes", alias], "bash -s", script)
         if run.returncode != 0:
             say(f"{BAD} {alias}: hardened setup failed: {(run.stderr or run.stdout).strip()[:300]}")
@@ -1528,6 +1605,7 @@ def _enroll_hardened(
             check=False,
         )
 
+    say(f"   {alias}: checking that the new key works and can run nothing else…")
     if restricted("@ping").returncode != 0:
         say(f"{BAD} {alias}: enrolled key does not work as {diag_user}")
         return None
@@ -1741,6 +1819,23 @@ def _cmd_enroll(args: argparse.Namespace) -> int:
             say("   Add --hardened to re-enrol it hardened, or --replace if you mean it.")
             return 2
 
+    # Before the name prompt and before sudo: a host that cannot run the shim is out here,
+    # with nothing written to it. --name with several hosts is refused just below, and
+    # must be judged on the hosts asked for rather than on the ones left.
+    if not args.name or len(aliases) == 1:
+        aliases = [
+            a
+            for a in aliases
+            if _host_python_ok(
+                a,
+                [*ssh_command(), "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", a],
+                system=args.hardened,
+            )
+        ]
+        if not aliases:
+            say(f"\n{BAD} nothing was enrolled")
+            return 1
+
     chosen_names = _resolve_enroll_names(
         aliases, args, existing={a: k for a, k in replaces.items() if k}
     )
@@ -1779,6 +1874,7 @@ def _cmd_enroll(args: argparse.Namespace) -> int:
         # What the host enforces today counts too: hosts.yaml can lag behind it (an
         # earlier run that rewrote the file, or a different copy of it), and a source
         # dropped here is dropped from the host's policy below.
+        say(f"   {alias}: reading the policy already on the host, if any…")
         on_host = _host_policy_sources(alias, ssh_argv)
         if on_host is not None:
             host_sources, host_paths = on_host
@@ -3433,6 +3529,9 @@ def cmd_provision(args: argparse.Namespace) -> int:
         shim_path, expected = _build_shim()
     except RuntimeError as exc:
         say(f"{BAD} {exc}")
+        return 1
+
+    if not _host_python_ok(host.alias, _ssh_base(args, host, settings), system=True):
         return 1
 
     port = str(host.ssh_port(settings.defaults))

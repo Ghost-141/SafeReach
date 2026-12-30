@@ -328,7 +328,7 @@ def test_password_is_read_before_any_ssh_runs(monkeypatch: pytest.MonkeyPatch) -
     def stop(*a, **k):
         raise Reached
 
-    monkeypatch.setattr(cli, "_resolve_enroll_names", stop)
+    monkeypatch.setattr(cli, "_host_python_ok", stop)  # the first ssh of an enrolment
     args = build_parser().parse_args(
         [
             "--config",

@@ -71,6 +71,8 @@ done
 [[ -n "$SHIM_SRC"   && -f "$SHIM_SRC"   ]] || { echo "--shim is required and must exist" >&2; exit 2; }
 
 command -v python3 >/dev/null || { echo "python3 is required on the target host" >&2; exit 1; }
+python3 -c 'import sys; sys.exit(sys.version_info < (3, 7))' || {
+    echo "python3 on this host is $(python3 -V 2>&1); the shim needs 3.7 or newer" >&2; exit 1; }
 
 # --- account ------------------------------------------------------------------------
 
