@@ -24,6 +24,7 @@ import os
 import re
 import shutil
 import subprocess
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -214,19 +215,23 @@ def discover(
     aliases: list[str] | None = None,
     probe: bool = True,
     timeout: int = 8,
+    each: Callable[[], None] = lambda: None,
 ) -> list[DiscoveredHost]:
-    """Resolve and optionally probe every alias in the user's SSH config."""
+    """Resolve and optionally probe every alias in the user's SSH config.
+
+    ``each`` is called as each host is done, so a caller can show how far along this is.
+    """
     names = aliases if aliases is not None else candidate_aliases(config_path)
     found: list[DiscoveredHost] = []
     for alias in names:
         host = resolve_alias(alias)
         if host.status == "error":
-            found.append(host)
-            continue
-        if probe:
+            pass
+        elif probe:
             host.status, host.detail = probe_alias(alias, timeout=timeout)
         else:
             host.status = "unknown"
             host.detail = "not probed"
         found.append(host)
+        each()
     return found

@@ -4,6 +4,29 @@ All notable changes, newest first. Versions are PyPI releases; each is tagged `v
 Every entry says what a user has to do on upgrade, because a shim fingerprint change
 refuses every host until `safereach shim-update --all` runs.
 
+## 0.7.0 — one command to set up, one to update
+
+The shim fingerprint is **unchanged**, so hosts already on the 0.6.0 shim need nothing.
+
+```bash
+# on a Mac, quit Claude Desktop first (⌘Q)
+uvx safereach@latest update
+```
+
+- **`safereach setup` does a first install in one go.** It lists the servers in
+  `~/.ssh/config` you can already reach, asks which to use, enrols them, and registers with
+  every agent on the machine. `setup <server>` adds one later, `--hardened` uses a dedicated
+  account, and `--yes` asks nothing. Running it again changes nothing that is already right.
+- **`safereach update` does an upgrade in one go.** It finds the newest release, moves the
+  agents that already use SafeReach to it, and updates hosts on an older shim. An agent you
+  took SafeReach out of stays out, and a custom `--config` is kept. New commands are
+  permitted on existing hosts only if you say yes; `--yes` leaves them off.
+- **Every wait shows that it is working.** In a terminal the current step has a moving mark
+  and a running clock, with a count where several hosts are tried, and says how long it took.
+  `doctor`, `tools`, `logs`, `curl scan`, `shim-update` and `unenroll` used to go quiet while
+  they waited on a host. Piped output stays plain lines.
+- `enroll`, `install`, `shim-update` and the rest work as before.
+
 ## 0.6.0 — more diagnostics, and a command to choose them
 
 The shim fingerprint **changes** (`d802528869b7` → `de741ebd66bb`), so **every host needs the new

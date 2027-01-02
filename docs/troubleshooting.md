@@ -28,6 +28,9 @@ the network; `doctor` answers whether each one is reachable and hardened.
 | `cannot read /etc/safereach/config.json: Permission denied` | Same cause on a host that was hardened later: the plain shim on your own account finds the root:diag policy and fails closed. `safereach unenroll <host> --plain-only --yes` removes the old plain access |
 | `install` says hosts `still run an older shim` | You ran it with `--no-host-update`, so it only reported. Run `safereach doctor --fix` (or `install` again without the flag). Until then this version refuses them |
 | `command not found: safereach` | You run it through `uvx`, which puts nothing on `PATH`. Use `uvx safereach@X.Y.Z <command>`, or `uv tool install safereach` |
+| `could not ask PyPI for the newest release` (from `update`) | No network, or a proxy in the way. It carried on with the version you ran; run it again once PyPI is reachable |
+| `no agent uses SafeReach yet` (from `update`) | `update` only moves agents that already have it. Run `uvx safereach@latest setup` |
+| `your agents use different hosts.yaml files` (from `update`) | It cannot pick one for all of them. Run `safereach --config FILE install AGENT` for each group |
 | `already on X, newer than this Y; left alone` | You ran an older release's `install`, often one uv had cached. Run `uvx safereach@latest install`, or add `--force` to go back on purpose |
 | `Nothing was changed; add the server by hand` | The agent's config is laid out in a way that cannot be edited safely (for Codex, usually `mcp_servers = { … }` inline). Add the printed command yourself, or rewrite it as a `[mcp_servers.<name>]` table and run `install` again |
 | `hosts.yaml could not be read` (from `install`) | The agents were registered, but safereach cannot start until the file is fixed. The line below it says what is wrong |
@@ -89,8 +92,7 @@ back over a change made underneath it. Quit it with ⌘Q (closing the window is 
 enough), then:
 
 ```bash
-uvx --refresh safereach@0.5.3 install
-safereach doctor
+uvx safereach@latest update
 ```
 
 `install` warns when Desktop is running and reads each config back after writing it, so a

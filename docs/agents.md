@@ -63,8 +63,8 @@ safereach install --unpinned            # register bare `uvx safereach` — not 
 **The pin.** `install` registers `uvx safereach@<the version that is running>`. Bare
 `uvx safereach` would refetch the newest release from PyPI on every launch, which for a
 tool holding production SSH keys is a standing supply-chain exposure on the one component
-whose job is to be a security boundary. Upgrades are therefore deliberate: install the
-new version, run `install` again, and the agents move. See
+whose job is to be a security boundary. Upgrades are therefore deliberate:
+`uvx safereach@latest update` moves the agents to the newest release when you run it. See
 [Upgrading](../README.md#upgrading).
 
 **Launchers.** `--launcher auto` (the default) picks `uvx` when it is on `PATH`, because

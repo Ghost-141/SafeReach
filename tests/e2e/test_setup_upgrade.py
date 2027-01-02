@@ -450,3 +450,34 @@ def test_provision_plan_for_an_ssh_config_host(host: rig.Host, tmp_path: Path) -
     assert code == 0, out
     assert f"{rig.ADMIN}@127.0.0.1:{host.port}" in out
     assert "'diag'" in out and "None" not in out
+
+
+# --------------------------------------------------------------------------------------
+# 0.7.0: `setup` is the whole first install. Last, because it enrols the host afresh.
+# --------------------------------------------------------------------------------------
+
+
+def test_setup_is_the_whole_first_install(host: rig.Host) -> None:
+    """One command, no hosts.yaml: the server is found, enrolled, and an agent registered."""
+    (host.home / ".cursor").mkdir(exist_ok=True)
+    fresh = host.home / "fresh.yaml"
+    # No `claude` or `code` on PATH: `code --add-mcp` would reach the developer's own VS Code.
+    env = {**host.env, "COLUMNS": "400", "PATH": "/usr/bin:/bin:/usr/sbin:/sbin"}
+    cmd = [sys.executable, "-m", "safereach", "--config", str(fresh), "setup"]
+    opts = {"env": env, "capture_output": True, "text": True, "timeout": 600, "check": False}
+
+    first = subprocess.run([*cmd, host.alias, "--hardened"], stdin=subprocess.DEVNULL, **opts)
+    out = first.stdout + first.stderr
+    assert first.returncode == 0, out
+    assert "is set up. Last step: quit and reopen your agents" in out
+    assert (
+        f"ssh_config_host: {host.alias}" in fresh.read_text() or "user: diag" in fresh.read_text()
+    )
+    assert str(fresh) in (host.home / ".cursor" / "mcp.json").read_text()
+    assert f"every host runs shim {CUR_FP}" in out
+
+    before = fresh.read_text()
+    again = subprocess.run(cmd, stdin=subprocess.DEVNULL, **opts)
+    assert again.returncode == 0, again.stdout + again.stderr
+    assert "1 server(s) already set up" in again.stderr
+    assert fresh.read_text() == before
