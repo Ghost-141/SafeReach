@@ -20,11 +20,16 @@ or reach a host it wasn't granted.
 ## Quick start
 
 ```bash
-uvx safereach@0.6.0 enroll --all      # set up every server you can already ssh to
-uvx safereach@0.6.0 install           # register with your agents
+uvx safereach@latest setup       # set up your servers and your agents
+uvx safereach@latest update      # later: move everything to the newest release
 ```
 
-Two commands. **No sudo required, no config file to edit, nothing installed globally.**
+`setup` lists the servers you can already reach, asks which to use, and registers with
+every AI agent on this machine. Then quit and reopen your agents. **No sudo required, no
+config file to edit, nothing installed globally.**
+
+No `uvx`? [Install uv](https://docs.astral.sh/uv/getting-started/installation/) first. For
+a production server, use `setup myserver --hardened` ([why](#enroll---hardened--for-production)).
 
 If `ssh myserver` works today, the agent can diagnose `myserver`.
 
@@ -87,7 +92,7 @@ mode, one container.
 ### Recommended — `uvx`, pinned
 
 ```bash
-uvx safereach@0.6.0 --help
+uvx safereach@latest setup
 ```
 
 Nothing installed globally, and it is the one launch form that works identically for every
@@ -97,13 +102,15 @@ anything moves; `uvx` does not.
 **The version pin is deliberate.** Bare `uvx safereach` refetches from PyPI on every
 launch — fine for most tools, wrong for one holding production SSH keys, since it is a
 standing supply-chain exposure on the component whose entire job is being a security
-boundary. `safereach install` pins automatically; `--unpinned` opts out, and is not
+boundary. So `@latest` is for the commands you type yourself; what `setup`, `update` and
+`install` register with your agents is always the exact version. They pin automatically; `--unpinned` opts out, and is not
 recommended.
 
 ### Alternative — a persistent install
 
 ```bash
-uv tool install safereach==0.6.0
+uv tool install safereach
+safereach setup
 ```
 
 To work from a checkout, see [CONTRIBUTING.md](CONTRIBUTING.md#development-setup).
@@ -111,6 +118,8 @@ To work from a checkout, see [CONTRIBUTING.md](CONTRIBUTING.md#development-setup
 ---
 
 ## Connecting your agents
+
+`setup` does this for you. To do it alone, or for some agents only:
 
 ```bash
 safereach install --list     # which agents are on this machine, and where each keeps its config
@@ -145,6 +154,9 @@ Details and the full list of supported agents: [docs/agents.md](docs/agents.md).
 ---
 
 ## Setting up hosts
+
+`setup` does this for you, with the default choices. `enroll` is the same step alone, and
+also asks for each host's name and which logs the agent may read.
 
 ### `enroll` — the default
 
@@ -254,35 +266,30 @@ guesses.**
 
 ## Upgrading
 
-Agents are pinned to a version (`uvx safereach@X.Y.Z`), so nothing changes until you say
-so. The [changelog](CHANGELOG.md) says which of these steps a release needs:
-
 ```bash
-uvx safereach@X.Y.Z install         # repoint every agent, update hosts on an older shim (0.5.3+)
-uvx safereach@X.Y.Z shim-update --all   # when the release changed the allowlist or the shim
-uvx safereach@X.Y.Z enroll <host> --hardened   # when the release changed root-owned host state
+uvx safereach@latest update
 ```
 
-From 0.5.3, `install` is the whole upgrade: after repointing the agents it updates every
-host still on an older shim, as `doctor --fix` would, asking for the sudo password where
-one is needed (or `--sudo-password-stdin`). A host on a newer shim is left alone.
-`--no-host-update` only reports. Then restart your agents.
+It moves every agent that already uses SafeReach to the newest release, updates every host
+still on an older shim (asking for the sudo password where one is needed), and asks before
+it permits any new command on a host. Then quit and reopen your agents. On a Mac, quit
+Claude Desktop (⌘Q) first, from a terminal outside it, or it can undo its part.
 
-Settings you added to the safereach entry yourself (`env`, timeouts, `enabled`) survive an
-upgrade from 0.5.6. An older release refuses to repoint an agent that is already on a newer
-one unless you pass `--force`.
+Nothing moves until you run this: agents stay pinned to a version. Until a host has the
+new shim it is **refused**, with a message naming the fingerprints, because a host quietly
+running an older, looser allowlist is the failure mode this tool exists to prevent.
+
+Now and then the [changelog](CHANGELOG.md) asks for one more step: when a release changes
+root-owned host state, re-run `enroll <host> --hardened`. Re-running it is always safe.
+
+For a specific version, or for scripts, run the step itself: `uvx safereach@X.Y.Z install`.
+It takes `--sudo-password-stdin`, `--no-host-update` and `--force`
+([details](docs/agents.md#options)). Coming from 0.4.0 or earlier, also run
+`safereach logs scan <host>` to pick each host's log sources.
 
 `uvx` puts no `safereach` command on your `PATH`. Where these docs say `safereach doctor`,
-type `uvx safereach@X.Y.Z doctor`, or run `uv tool install safereach` once to get the
-short form.
-
-Coming from 0.4.0: `install`, then `safereach doctor --fix` — it updates the shim on
-every stale host, plain or hardened, and checks each one with the enrolled key. Then
-`safereach logs scan <host>` to pick each host's log sources. Coming from 0.1.1? Go
-straight to 0.6.0 and run all three. Until the new shim is on a host, a
-host on the old rules is **refused**, with a message naming the fingerprints — a host
-quietly running an older, looser allowlist is the failure mode this tool exists to
-prevent. Enrolment is idempotent, so re-running it is always safe.
+type `uvx safereach@latest doctor`, or run `uv tool install safereach` once to get the
+short form; `safereach update` then keeps that up to date too.
 
 ---
 

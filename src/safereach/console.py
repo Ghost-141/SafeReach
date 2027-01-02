@@ -18,7 +18,11 @@ from __future__ import annotations
 
 import os
 import sys
+import threading
+import time
+from typing import Any
 
+from rich.cells import set_cell_size
 from rich.console import Console
 from rich.table import Table
 from rich.theme import Theme
@@ -40,7 +44,88 @@ THEME = Theme(
     }
 )
 
-console = Console(
+
+class _Console(Console):
+    """A console that can say "still working on this" while the CLI waits for something.
+
+    ``busy`` starts a line with a moving mark and a running clock. Whatever is printed or
+    asked next ends it, so no caller has to remember to stop it and it cannot be left
+    spinning over a prompt. Off a terminal it is one plain line and nothing moves.
+    """
+
+    _FRAMES = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
+    _activity: _Activity | None = None
+
+    def busy(self, text: str, *, total: int = 0, keep: bool = True) -> None:
+        """Show ``text`` until the next output. ``total`` adds a count that `tick` moves.
+
+        ``keep=False`` is for a wait whose result line says it all: nothing stays behind.
+        """
+        self.settle()
+        if not is_interactive() or os.environ.get("TERM") == "dumb":
+            if keep:
+                super().print(f"   {text}…", markup=False, highlight=False)
+            return
+        self._activity = _Activity(text, total, keep)
+
+    def tick(self) -> None:
+        """One more of ``total`` is done."""
+        if self._activity:
+            self._activity.done += 1
+
+    def settle(self) -> None:
+        """End the current activity. Call it before anything that bypasses this console."""
+        activity, self._activity = self._activity, None
+        if activity is None:
+            return
+        took = activity.stop()
+        if activity.keep:
+            clock = f" ({_clock(took)})" if took >= 1 else ""
+            super().print(f"   {activity.text}…{clock}", markup=False, highlight=False)
+
+    def print(self, *args: Any, **kwargs: Any) -> None:
+        self.settle()
+        super().print(*args, **kwargs)
+
+
+def _clock(seconds: float) -> str:
+    whole = int(seconds)
+    return f"{whole // 60}m {whole % 60:02d}s" if whole >= 60 else f"{whole}s"
+
+
+class _Activity:
+    """One line redrawn in place on stderr by its own thread, because the caller is blocked."""
+
+    def __init__(self, text: str, total: int, keep: bool) -> None:
+        self.text, self.total, self.keep, self.done = text, total, keep, 0
+        self._started = time.monotonic()
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._draw, daemon=True)
+        self._thread.start()
+
+    def _draw(self) -> None:
+        frame = 0
+        while not self._stop.is_set():
+            mark = _Console._FRAMES[frame % len(_Console._FRAMES)]
+            count = f" {self.done}/{self.total}" if self.total else ""
+            tail = f"…{count}  {_clock(time.monotonic() - self._started)}"
+            # One row only: a line that wrapped could not be redrawn in place.
+            room = max(console.width - len(tail) - 4, 10)
+            text = self.text if len(self.text) <= room else set_cell_size(self.text, room)
+            sys.stderr.write(f"\r\x1b[2K {mark} {text}{tail}")
+            sys.stderr.flush()
+            frame += 1
+            self._stop.wait(0.1)
+
+    def stop(self) -> float:
+        self._stop.set()
+        self._thread.join()
+        sys.stderr.write("\r\x1b[2K")
+        sys.stderr.flush()
+        return time.monotonic() - self._started
+
+
+console = _Console(
     stderr=True,  # never stdout — see the module docstring
     theme=THEME,
     # rich already disables colour when piped; NO_COLOR is honoured explicitly because

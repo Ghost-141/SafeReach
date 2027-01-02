@@ -318,7 +318,12 @@ def test_help_groups_commands_by_task() -> None:
     from safereach.cli import COMMAND_GROUPS
 
     titles = [title for title, _ in COMMAND_GROUPS]
-    assert titles == ["Setting up servers", "Connecting agents", "Checking and debugging"]
+    assert titles == [
+        "Start here",
+        "Setting up servers",
+        "Connecting agents",
+        "Checking and debugging",
+    ]
 
     listed = {cmd for _, rows in COMMAND_GROUPS for cmd, _ in rows}
     assert {"enroll", "install", "doctor", "rename", "validate"} <= listed
